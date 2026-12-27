@@ -1,0 +1,578 @@
+-- SkillGraph Production PostgreSQL Schema & Row-Level Security (RLS)
+-- Supported runtime: PostgreSQL 16 (postgres:16-alpine, schema-compatible with PostgreSQL 15+).
+-- Validated live against PostgreSQL 16.16 via scripts/verify_postgres_rls.sql.
+-- Requires explicit tenant context per transaction:
+--   SET LOCAL app.current_tenant_id = '<tenant_id>';
+
+BEGIN;
+
+-- Dedicated least-privilege application role (never superuser / never BYPASSRLS)
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'skillgraph_app') THEN
+        CREATE ROLE skillgraph_app NOINHERIT LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END
+$$;
+
+CREATE SCHEMA IF NOT EXISTS skillgraph;
+SET search_path TO skillgraph, public;
+
+CREATE TABLE IF NOT EXISTS tenants (
+    id          BIGSERIAL PRIMARY KEY,
+    name        TEXT NOT NULL,
+    slug        TEXT NOT NULL UNIQUE,
+    status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    id                    BIGSERIAL PRIMARY KEY,
+    tenant_id             BIGINT NOT NULL REFERENCES tenants(id),
+    name                  TEXT NOT NULL,
+    email                 TEXT NOT NULL UNIQUE,
+    password_hash         TEXT NOT NULL,
+    role                  TEXT NOT NULL CHECK (role IN ('student','reviewer','officer','college_admin','recruiter','platform_admin')),
+    branch                TEXT,
+    cgpa                  NUMERIC(4,2) CHECK (cgpa IS NULL OR cgpa BETWEEN 0 AND 10),
+    backlogs              INTEGER CHECK (backlogs IS NULL OR backlogs BETWEEN 0 AND 20),
+    academic_verified     BOOLEAN NOT NULL DEFAULT FALSE,
+    academic_verified_by  BIGINT,
+    academic_verified_at  TIMESTAMPTZ,
+    github_consent        BOOLEAN NOT NULL DEFAULT FALSE,
+    share_with_recruiters BOOLEAN NOT NULL DEFAULT FALSE,
+    is_active             BOOLEAN NOT NULL DEFAULT TRUE,
+    failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until          TIMESTAMPTZ,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    password_changed_at   TIMESTAMPTZ,
+    erased_at             TIMESTAMPTZ,
+    UNIQUE (tenant_id, id),
+    CHECK (academic_verified_by IS NULL OR academic_verified_by <> id),
+    FOREIGN KEY (tenant_id, academic_verified_by) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    jti        TEXT PRIMARY KEY,
+    tenant_id  BIGINT NOT NULL REFERENCES tenants(id),
+    user_id    BIGINT NOT NULL,
+    csrf_token TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    ip_addr    TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS claims (
+    id         BIGSERIAL PRIMARY KEY,
+    tenant_id  BIGINT NOT NULL REFERENCES tenants(id),
+    user_id    BIGINT NOT NULL,
+    skill      TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, user_id, skill),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS evidence (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           BIGINT NOT NULL REFERENCES tenants(id),
+    user_id             BIGINT NOT NULL,
+    skill               TEXT NOT NULL,
+    kind                TEXT NOT NULL CHECK (kind IN ('project','lab','certificate','github','test','mentor_attestation')),
+    title               TEXT NOT NULL,
+    source_url          TEXT NOT NULL DEFAULT '',
+    details             TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'submitted' CHECK (status IN ('submitted','verified','rejected')),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    verified_at         TIMESTAMPTZ,
+    expires_at          TIMESTAMPTZ,
+    verified_by         BIGINT,
+    review_note         TEXT NOT NULL DEFAULT '',
+    verification_method    TEXT NOT NULL DEFAULT '',
+    rubric_json            JSONB NOT NULL DEFAULT '{}'::jsonb,
+    rubric_code            TEXT NOT NULL DEFAULT 'practical_competency_v1',
+    validity_days          INTEGER CHECK (validity_days IS NULL OR validity_days BETWEEN 30 AND 730),
+    reverification_note    TEXT NOT NULL DEFAULT '',
+    supersedes_evidence_id BIGINT,
+    UNIQUE (tenant_id, id),
+    CHECK (verified_by IS NULL OR verified_by <> user_id),
+    CHECK (supersedes_evidence_id IS NULL OR supersedes_evidence_id <> id),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, verified_by) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, supersedes_evidence_id) REFERENCES evidence(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS evidence_attachments (
+    id                BIGSERIAL PRIMARY KEY,
+    tenant_id         BIGINT NOT NULL REFERENCES tenants(id),
+    evidence_id       BIGINT NOT NULL,
+    uploaded_by       BIGINT NOT NULL,
+    original_filename TEXT NOT NULL,
+    storage_relpath   TEXT NOT NULL UNIQUE,
+    mime_type         TEXT NOT NULL,
+    size_bytes        INTEGER NOT NULL CHECK (size_bytes > 0),
+    sha256            TEXT NOT NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, evidence_id) REFERENCES evidence(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, uploaded_by) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS student_profiles (
+    user_id         BIGINT PRIMARY KEY,
+    tenant_id       BIGINT NOT NULL REFERENCES tenants(id),
+    roll_number     TEXT NOT NULL DEFAULT '',
+    graduation_year INTEGER CHECK (graduation_year IS NULL OR graduation_year BETWEEN 2020 AND 2040),
+    headline        TEXT NOT NULL DEFAULT '',
+    bio             TEXT NOT NULL DEFAULT '',
+    portfolio_url   TEXT NOT NULL DEFAULT '',
+    target_roles    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        BIGINT NOT NULL REFERENCES tenants(id),
+    company          TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    role_type        TEXT NOT NULL,
+    opportunity_kind TEXT NOT NULL DEFAULT 'full_time' CHECK (opportunity_kind IN ('full_time','internship')),
+    location         TEXT NOT NULL DEFAULT '',
+    description      TEXT NOT NULL DEFAULT '',
+    min_cgpa                 NUMERIC(4,2) NOT NULL CHECK (min_cgpa BETWEEN 0 AND 10),
+    max_backlogs             INTEGER NOT NULL CHECK (max_backlogs BETWEEN 0 AND 20),
+    required_skills          JSONB NOT NULL,
+    allowed_branches         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    allowed_graduation_years JSONB NOT NULL DEFAULT '[]'::jsonb,
+    required_skill_levels    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    application_open_date    DATE,
+    application_close_date   DATE,
+    owner_officer_id         BIGINT,
+    date_text                DATE NOT NULL,
+    rule_version             INTEGER NOT NULL DEFAULT 1,
+    state                    TEXT NOT NULL DEFAULT 'upcoming' CHECK (state IN ('upcoming','open','closed','completed')),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, owner_officer_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS applications (
+    id                          BIGSERIAL PRIMARY KEY,
+    tenant_id                   BIGINT NOT NULL REFERENCES tenants(id),
+    user_id                     BIGINT NOT NULL,
+    job_id                      BIGINT NOT NULL,
+    status                      TEXT NOT NULL CHECK (status IN ('pending_officer_review','approved','rejected','withdrawn')),
+    pipeline_stage              TEXT NOT NULL DEFAULT 'application_submitted' CHECK (pipeline_stage IN (
+                                    'application_submitted','officer_screening','shortlisted','assessment',
+                                    'interview','final_selection','offer_issued','offer_accepted',
+                                    'offer_declined','rejected','withdrawn'
+                                )),
+    reason                      TEXT NOT NULL DEFAULT '',
+    rule_snapshot               JSONB NOT NULL,
+    student_competency_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+    snapshot_immutable_at       TIMESTAMPTZ,
+    internal_notes              TEXT NOT NULL DEFAULT '',
+    applied_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    withdrawn_at                TIMESTAMPTZ,
+    reviewed_by                 BIGINT,
+    reviewed_at                 TIMESTAMPTZ,
+    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, user_id, job_id),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
+    FOREIGN KEY (tenant_id, reviewed_by) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS application_stage_transitions (
+    id                   BIGSERIAL PRIMARY KEY,
+    tenant_id            BIGINT NOT NULL REFERENCES tenants(id),
+    application_id       BIGINT NOT NULL,
+    from_stage           TEXT,
+    to_stage             TEXT NOT NULL CHECK (to_stage IN (
+                             'application_submitted','officer_screening','shortlisted','assessment',
+                             'interview','final_selection','offer_issued','offer_accepted',
+                             'offer_declined','rejected','withdrawn'
+                         )),
+    actor_id             BIGINT NOT NULL,
+    actor_role           TEXT NOT NULL,
+    student_visible_note TEXT NOT NULL DEFAULT '',
+    internal_note        TEXT NOT NULL DEFAULT '',
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, application_id) REFERENCES applications(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, actor_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS placement_schedules (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           BIGINT NOT NULL REFERENCES tenants(id),
+    application_id      BIGINT NOT NULL,
+    job_id              BIGINT NOT NULL,
+    user_id             BIGINT NOT NULL,
+    stage_type          TEXT NOT NULL CHECK (stage_type IN ('assessment','technical_interview','hr_interview','group_discussion')),
+    scheduled_at        TIMESTAMPTZ NOT NULL,
+    location_or_link    TEXT NOT NULL,
+    officer_id          BIGINT NOT NULL,
+    notification_status TEXT NOT NULL DEFAULT 'notified' CHECK (notification_status IN ('notified','acknowledged')),
+    completion_status   TEXT NOT NULL DEFAULT 'scheduled' CHECK (completion_status IN ('scheduled','rescheduled','completed','cancelled')),
+    cancellation_reason TEXT NOT NULL DEFAULT '',
+    reschedule_count    INTEGER NOT NULL DEFAULT 0 CHECK (reschedule_count >= 0),
+    notes               TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, application_id) REFERENCES applications(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, officer_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS schedule_history (
+    id                    BIGSERIAL PRIMARY KEY,
+    tenant_id             BIGINT NOT NULL REFERENCES tenants(id),
+    schedule_id           BIGINT NOT NULL,
+    event_type            TEXT NOT NULL CHECK (event_type IN ('scheduled','rescheduled','completed','cancelled','acknowledged')),
+    previous_scheduled_at TIMESTAMPTZ,
+    new_scheduled_at      TIMESTAMPTZ,
+    reason                TEXT NOT NULL DEFAULT '',
+    actor_id              BIGINT NOT NULL,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, schedule_id) REFERENCES placement_schedules(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, actor_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS placement_offers (
+    id                    BIGSERIAL PRIMARY KEY,
+    tenant_id             BIGINT NOT NULL REFERENCES tenants(id),
+    application_id        BIGINT NOT NULL,
+    job_id                BIGINT NOT NULL,
+    user_id               BIGINT NOT NULL,
+    opportunity_kind      TEXT NOT NULL CHECK (opportunity_kind IN ('full_time','internship')),
+    offer_status          TEXT NOT NULL DEFAULT 'issued' CHECK (offer_status IN ('issued','accepted','declined','withdrawn_by_officer','superseded')),
+    issue_date            DATE NOT NULL,
+    response_deadline     DATE NOT NULL,
+    compensation_summary  TEXT NOT NULL,
+    student_responded_at  TIMESTAMPTZ,
+    student_response_note TEXT NOT NULL DEFAULT '',
+    officer_verified_by   BIGINT,
+    officer_verified_at   TIMESTAMPTZ,
+    outcome_status        TEXT NOT NULL DEFAULT 'pending_response' CHECK (outcome_status IN ('pending_response','pending_officer_verification','confirmed_placed','declined','cancelled')),
+    correction_reason     TEXT NOT NULL DEFAULT '',
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, application_id),
+    FOREIGN KEY (tenant_id, application_id) REFERENCES applications(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, officer_verified_by) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS offer_outcomes_audit (
+    id              BIGSERIAL PRIMARY KEY,
+    tenant_id       BIGINT NOT NULL REFERENCES tenants(id),
+    offer_id        BIGINT NOT NULL,
+    event_type      TEXT NOT NULL CHECK (event_type IN ('offer_issued','student_accepted','student_declined','officer_verified_outcome','officer_corrected')),
+    previous_status TEXT,
+    new_status      TEXT NOT NULL,
+    actor_id        BIGINT NOT NULL,
+    reason          TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, offer_id) REFERENCES placement_offers(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, actor_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS appeals (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   BIGINT NOT NULL REFERENCES tenants(id),
+    user_id     BIGINT NOT NULL,
+    job_id      BIGINT NOT NULL,
+    reason      TEXT NOT NULL,
+    state       TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','resolved','rejected')),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    reviewed_by BIGINT,
+    reviewed_at TIMESTAMPTZ,
+    review_note TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
+    FOREIGN KEY (tenant_id, reviewed_by) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS learning_progress (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   BIGINT NOT NULL REFERENCES tenants(id),
+    user_id     BIGINT NOT NULL,
+    skill       TEXT NOT NULL,
+    task_title  TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('not_started','in_progress','completed')),
+    evidence_id BIGINT,
+    notes       TEXT NOT NULL DEFAULT '',
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, user_id, skill, task_title),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, evidence_id) REFERENCES evidence(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS learning_actions (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           BIGINT NOT NULL REFERENCES tenants(id),
+    user_id             BIGINT NOT NULL,
+    job_id              BIGINT,
+    skill               TEXT NOT NULL,
+    objective           TEXT NOT NULL,
+    description         TEXT NOT NULL DEFAULT '',
+    suggested_activity  TEXT NOT NULL DEFAULT '',
+    reference_resources JSONB NOT NULL DEFAULT '[]'::jsonb,
+    target_date         DATE,
+    status              TEXT NOT NULL DEFAULT 'planned'
+                        CHECK (status IN ('planned','in_progress','completed','evidence_submitted')),
+    completion_notes    TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS learning_action_evidence (
+    action_id   BIGINT NOT NULL,
+    evidence_id BIGINT NOT NULL,
+    tenant_id   BIGINT NOT NULL REFERENCES tenants(id),
+    linked_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (action_id, evidence_id),
+    FOREIGN KEY (tenant_id, action_id) REFERENCES learning_actions(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, evidence_id) REFERENCES evidence(tenant_id, id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS eligibility_decisions (
+    id                      BIGSERIAL PRIMARY KEY,
+    tenant_id               BIGINT NOT NULL REFERENCES tenants(id),
+    user_id                 BIGINT NOT NULL,
+    job_id                  BIGINT NOT NULL,
+    trigger_event           TEXT NOT NULL CHECK (trigger_event IN (
+                                'evidence_verified','evidence_rejected','competency_expired',
+                                'academics_verified','manual_recheck','application_submitted'
+                            )),
+    trigger_ref_id          BIGINT,
+    actor_id                BIGINT NOT NULL,
+    rule_version            INTEGER NOT NULL,
+    previous_status         TEXT,
+    new_status              TEXT NOT NULL CHECK (new_status IN ('eligible','ineligible','unknown_pending_verification')),
+    eligible                BOOLEAN NOT NULL,
+    changed_criteria_json   JSONB NOT NULL DEFAULT '[]'::jsonb,
+    evidence_refs_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    application_status_note TEXT NOT NULL DEFAULT '',
+    explanation             TEXT NOT NULL DEFAULT '',
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
+    FOREIGN KEY (tenant_id, actor_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS consent_history (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    BIGINT NOT NULL REFERENCES tenants(id),
+    user_id      BIGINT NOT NULL,
+    consent_type TEXT NOT NULL,
+    granted      BOOLEAN NOT NULL,
+    recorded_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS mocks (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        BIGINT NOT NULL REFERENCES tenants(id),
+    user_id          BIGINT NOT NULL,
+    role             TEXT NOT NULL,
+    aptitude_score   INTEGER NOT NULL,
+    coding_score     INTEGER NOT NULL,
+    interview_status TEXT NOT NULL,
+    weak_topics      JSONB NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS mock_reviews (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        BIGINT NOT NULL REFERENCES tenants(id),
+    mock_id          BIGINT NOT NULL UNIQUE,
+    reviewer_id      BIGINT NOT NULL,
+    feedback         TEXT NOT NULL,
+    readiness_rating INTEGER NOT NULL CHECK (readiness_rating BETWEEN 1 AND 4),
+    reviewed_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, mock_id) REFERENCES mocks(tenant_id, id),
+    FOREIGN KEY (tenant_id, reviewer_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   BIGINT NOT NULL REFERENCES tenants(id),
+    actor_id    BIGINT NOT NULL,
+    action      TEXT NOT NULL,
+    payload     JSONB NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    prev_digest TEXT NOT NULL,
+    digest      TEXT NOT NULL
+);
+
+-- Append-only audit log enforcement
+CREATE TABLE IF NOT EXISTS platform_audit_events (
+    id          BIGSERIAL PRIMARY KEY,
+    actor_id    BIGINT NOT NULL REFERENCES users(id),
+    action      TEXT NOT NULL,
+    payload     JSONB NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    prev_digest TEXT NOT NULL,
+    digest      TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_tenant_user_skill_ci
+    ON claims(tenant_id, user_id, LOWER(TRIM(skill)));
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_appeals_one_open_per_job
+    ON appeals(tenant_id, user_id, job_id) WHERE state = 'open';
+
+CREATE OR REPLACE FUNCTION skillgraph.reject_audit_mutation()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'AUDIT_LOG_IMMUTABLE';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_platform_audit_no_update ON platform_audit_events;
+CREATE TRIGGER trg_platform_audit_no_update BEFORE UPDATE ON platform_audit_events
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_platform_audit_no_delete ON platform_audit_events;
+CREATE TRIGGER trg_platform_audit_no_delete BEFORE DELETE ON platform_audit_events
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_audit_no_update ON audit_events;
+CREATE TRIGGER trg_audit_no_update BEFORE UPDATE ON audit_events
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+CREATE INDEX IF NOT EXISTS idx_learning_actions_tenant_user
+    ON learning_actions(tenant_id, user_id, status);
+CREATE INDEX IF NOT EXISTS idx_elig_decisions_tenant_user_job
+    ON eligibility_decisions(tenant_id, user_id, job_id, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_offers_one_confirmed_per_kind
+    ON placement_offers(tenant_id, user_id, opportunity_kind)
+    WHERE outcome_status = 'confirmed_placed';
+
+-- Tenant-scoped operational indexes mirroring SQLite migrations 002-007
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_slug ON tenants(slug);
+CREATE INDEX IF NOT EXISTS idx_users_tenant_role ON users(tenant_id, role);
+CREATE INDEX IF NOT EXISTS idx_users_tenant_acad_ver ON users(tenant_id, role, academic_verified);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_active ON sessions(user_id, revoked_at);
+CREATE INDEX IF NOT EXISTS idx_student_profiles_tenant ON student_profiles(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_claims_tenant_user ON claims(tenant_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_evidence_tenant_user_status ON evidence(tenant_id, user_id, status);
+CREATE INDEX IF NOT EXISTS idx_evidence_tenant_status_id ON evidence(tenant_id, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_evidence_supersedes ON evidence(tenant_id, supersedes_evidence_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_tenant_evidence ON evidence_attachments(tenant_id, evidence_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_tenant_date ON jobs(tenant_id, date_text);
+CREATE INDEX IF NOT EXISTS idx_applications_tenant_status ON applications(tenant_id, status);
+CREATE INDEX IF NOT EXISTS idx_app_stage_trans_tenant_app ON application_stage_transitions(tenant_id, application_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_schedules_tenant_app ON placement_schedules(tenant_id, application_id);
+CREATE INDEX IF NOT EXISTS idx_schedules_tenant_user ON placement_schedules(tenant_id, user_id, completion_status);
+CREATE INDEX IF NOT EXISTS idx_schedule_history_tenant_sched ON schedule_history(tenant_id, schedule_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_offers_tenant_user ON placement_offers(tenant_id, user_id, outcome_status);
+CREATE INDEX IF NOT EXISTS idx_offer_audit_tenant_offer ON offer_outcomes_audit(tenant_id, offer_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_appeals_tenant_state ON appeals(tenant_id, state);
+CREATE INDEX IF NOT EXISTS idx_learning_tenant_user ON learning_progress(tenant_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_learning_actions_tenant_skill ON learning_actions(tenant_id, user_id, skill);
+CREATE INDEX IF NOT EXISTS idx_action_evidence_tenant ON learning_action_evidence(tenant_id, evidence_id);
+CREATE INDEX IF NOT EXISTS idx_consent_history_tenant_user ON consent_history(tenant_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_mocks_tenant_user ON mocks(tenant_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_mock_reviews_tenant ON mock_reviews(tenant_id, mock_id);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant_id ON audit_events(tenant_id, id);
+
+DROP TRIGGER IF EXISTS trg_audit_no_delete ON audit_events;
+CREATE TRIGGER trg_audit_no_delete BEFORE DELETE ON audit_events
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_elig_decisions_no_update ON eligibility_decisions;
+CREATE TRIGGER trg_elig_decisions_no_update BEFORE UPDATE ON eligibility_decisions
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_elig_decisions_no_delete ON eligibility_decisions;
+CREATE TRIGGER trg_elig_decisions_no_delete BEFORE DELETE ON eligibility_decisions
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_app_stage_trans_no_update ON application_stage_transitions;
+CREATE TRIGGER trg_app_stage_trans_no_update BEFORE UPDATE ON application_stage_transitions
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_app_stage_trans_no_delete ON application_stage_transitions;
+CREATE TRIGGER trg_app_stage_trans_no_delete BEFORE DELETE ON application_stage_transitions
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_schedule_history_no_update ON schedule_history;
+CREATE TRIGGER trg_schedule_history_no_update BEFORE UPDATE ON schedule_history
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_schedule_history_no_delete ON schedule_history;
+CREATE TRIGGER trg_schedule_history_no_delete BEFORE DELETE ON schedule_history
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_offer_audit_no_update ON offer_outcomes_audit;
+CREATE TRIGGER trg_offer_audit_no_update BEFORE UPDATE ON offer_outcomes_audit
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_offer_audit_no_delete ON offer_outcomes_audit;
+CREATE TRIGGER trg_offer_audit_no_delete BEFORE DELETE ON offer_outcomes_audit
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+-- Tenant helper function (fails closed when app.current_tenant_id is unset)
+CREATE OR REPLACE FUNCTION skillgraph.current_tenant_id()
+RETURNS BIGINT LANGUAGE sql STABLE AS $$
+    SELECT NULLIF(current_setting('app.current_tenant_id', true), '')::BIGINT;
+$$;
+
+-- Enable and FORCE Row-Level Security on every tenant-scoped table
+DO $$
+DECLARE
+    tbl TEXT;
+BEGIN
+    FOREACH tbl IN ARRAY ARRAY[
+        'users','student_profiles','sessions','claims','evidence','evidence_attachments',
+        'jobs','applications','application_stage_transitions','placement_schedules','schedule_history',
+        'placement_offers','offer_outcomes_audit','appeals','learning_progress',
+        'learning_actions','learning_action_evidence','eligibility_decisions',
+        'consent_history','mocks','mock_reviews','audit_events'
+    ]
+    LOOP
+        EXECUTE format('ALTER TABLE skillgraph.%I ENABLE ROW LEVEL SECURITY', tbl);
+        EXECUTE format('ALTER TABLE skillgraph.%I FORCE ROW LEVEL SECURITY', tbl);
+        EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON skillgraph.%I', tbl);
+        EXECUTE format(
+            'CREATE POLICY tenant_isolation ON skillgraph.%I '
+            'USING (tenant_id = skillgraph.current_tenant_id()) '
+            'WITH CHECK (tenant_id = skillgraph.current_tenant_id())',
+            tbl
+        );
+    END LOOP;
+END
+$$;
+
+-- Least-privilege grants to skillgraph_app
+GRANT USAGE ON SCHEMA skillgraph TO skillgraph_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON
+    tenants, users, student_profiles, sessions, claims, evidence, evidence_attachments,
+    jobs, applications, placement_schedules, placement_offers, appeals,
+    learning_progress, learning_actions, learning_action_evidence,
+    consent_history, mocks, mock_reviews
+TO skillgraph_app;
+GRANT SELECT, INSERT ON
+    audit_events, platform_audit_events, eligibility_decisions,
+    application_stage_transitions, schedule_history, offer_outcomes_audit
+TO skillgraph_app;
+REVOKE UPDATE, DELETE, TRUNCATE ON
+    audit_events, platform_audit_events, eligibility_decisions,
+    application_stage_transitions, schedule_history, offer_outcomes_audit
+FROM skillgraph_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA skillgraph TO skillgraph_app;
+
+COMMIT;

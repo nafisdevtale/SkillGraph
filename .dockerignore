@@ -1,0 +1,15 @@
+.git
+.venv
+__pycache__
+.pytest_cache
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+uploads
+backups
+.env
+.env.*
+!.env.example
+.DS_Store
+node_modules

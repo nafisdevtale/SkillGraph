@@ -1,0 +1,532 @@
+#!/usr/bin/env node
+/**
+ * Real-browser (Chromium / Google Chrome via CDP) E2E and automated WCAG 2.2 AA audit
+ * for SkillGraph using ONLY synthetic test fixtures on an isolated localhost server.
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+
+function findPythonBinary() {
+  const candidates = [
+    process.env.PYTHON_BIN,
+    '/Library/Frameworks/Python.framework/Versions/3.14/bin/python3',
+    '/opt/homebrew/bin/python3',
+    '/usr/bin/python3',
+    '/usr/local/bin/python3',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return 'python3';
+}
+
+function findChromeBinary() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error(`No Chrome/Chromium binary found (checked: ${candidates.join(', ')})`);
+}
+
+class CDPClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.events = [];
+    this.consoleErrors = [];
+    this.pageErrors = [];
+    this.failedRequests = [];
+    this.dialogs = [];
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', resolve, { once: true });
+      this.ws.addEventListener('error', reject, { once: true });
+    });
+    this.ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id) {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(`${entry.method}: ${msg.error.message}`));
+          else entry.resolve(msg.result);
+        }
+      } else if (msg.method) {
+        this.events.push(msg);
+        if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+          this.consoleErrors.push(msg.params.args?.map((a) => a.value ?? a.description).join(' '));
+        } else if (msg.method === 'Runtime.exceptionThrown') {
+          this.pageErrors.push(msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text || 'Runtime.exceptionThrown');
+        } else if (msg.method === 'Network.responseReceived' && msg.params?.response?.status >= 500) {
+          this.failedRequests.push(`${msg.params.response.status} ${msg.params.response.url}`);
+        } else if (msg.method === 'Page.javascriptDialogOpening') {
+          this.dialogs.push({ type: msg.params.type, message: msg.params.message });
+          this.send('Page.handleJavaScriptDialog', { accept: false }).catch(() => {});
+        }
+      }
+    });
+  }
+
+  async send(method, params = {}) {
+    await this.ready;
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, method });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval(expression) {
+    const res = await this.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(`Browser eval failed: ${res.exceptionDetails.exception?.description || res.exceptionDetails.text}`);
+    }
+    return res.result?.value;
+  }
+
+  async close() {
+    try { this.ws.close(); } catch {}
+  }
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => resolve(addr.port));
+    });
+  });
+}
+
+function httpGetJson(url) {
+  return new Promise((resolve, reject) => {
+    http.get(url, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+        } else {
+          reject(new Error(`HTTP ${res.statusCode}`));
+        }
+      });
+    }).on('error', reject);
+  });
+}
+
+async function waitForHttp(url, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      return await httpGetJson(url);
+    } catch {}
+    await delay(200);
+  }
+  throw new Error(`Timed out waiting for ${url}`);
+}
+
+async function waitForSelector(cdp, selector, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const found = await cdp.eval(`Boolean(document.querySelector(${JSON.stringify(selector)}))`);
+    if (found) return;
+    await delay(100);
+  }
+  const bodyText = await cdp.eval(`document.body.innerText.slice(0, 400)`);
+  throw new Error(`Timed out waiting for selector ${selector}. Body: ${bodyText}`);
+}
+
+async function clickSelector(cdp, selector) {
+  await waitForSelector(cdp, selector);
+  const ok = await cdp.eval(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return false;
+    el.scrollIntoView({ block: 'center' });
+    el.click();
+    return true;
+  })()`);
+  if (!ok) throw new Error(`Click failed on ${selector}`);
+}
+
+async function setValue(cdp, selector, value) {
+  await waitForSelector(cdp, selector);
+  await cdp.eval(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    el.value = ${JSON.stringify(String(value))};
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+}
+
+async function runA11yAudit(cdp, label) {
+  return await cdp.eval(`(() => {
+    function parseColor(str) {
+      const m = str.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+      if (!m) return null;
+      return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+    }
+    function relLum({ r, g, b }) {
+      const s = [r, g, b].map((v) => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2];
+    }
+    function contrast(fg, bg) {
+      const l1 = relLum(fg), l2 = relLum(bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    }
+    function effectiveBg(el) {
+      let cur = el;
+      while (cur) {
+        const bg = parseColor(getComputedStyle(cur).backgroundColor);
+        if (bg && bg.a > 0.85) return bg;
+        cur = cur.parentElement;
+      }
+      return { r: 9, g: 15, b: 29, a: 1 };
+    }
+    function accessibleName(el) {
+      const aria = (el.getAttribute('aria-label') || '').trim();
+      if (aria) return aria;
+      const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+      if (labelledBy) {
+        const txt = labelledBy.split(/\\s+/).map((id) => document.getElementById(id)?.innerText || '').join(' ').trim();
+        if (txt) return txt;
+      }
+      if (el.id) {
+        const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+      }
+      const wrap = el.closest('label');
+      if (wrap && wrap.innerText.trim()) return wrap.innerText.trim();
+      return (el.innerText || el.textContent || el.value || '').trim();
+    }
+
+    const issues = [];
+    if (document.documentElement.lang !== 'en') issues.push('Missing lang="en"');
+    if (!document.title.trim()) issues.push('Empty <title>');
+    if (!document.querySelector('meta[name="viewport"]')) issues.push('Missing viewport meta');
+    if (!document.querySelector('h1')) issues.push('Missing <h1> heading');
+    const overflow = document.documentElement.scrollWidth - window.innerWidth;
+    if (overflow > 2) issues.push('Horizontal overflow ' + overflow + 'px');
+
+    const controls = [...document.querySelectorAll('input, select, textarea, button')].filter((el) => {
+      const st = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+    });
+    const unlabeled = [];
+    const smallTargets = [];
+    for (const el of controls) {
+      if (el.type === 'hidden') continue;
+      if (!accessibleName(el)) unlabeled.push(el.tagName + ':' + (el.name || el.className));
+      const r = el.getBoundingClientRect();
+      if (el.tagName === 'BUTTON' && (r.width < 24 || r.height < 24)) {
+        smallTargets.push({ text: accessibleName(el).slice(0, 30), w: Math.round(r.width), h: Math.round(r.height) });
+      }
+    }
+    if (unlabeled.length) issues.push('Unlabeled controls: ' + unlabeled.join(', '));
+    if (smallTargets.length) issues.push('Target <24px: ' + JSON.stringify(smallTargets));
+
+    const lowContrast = [];
+    const textEls = [...document.querySelectorAll('h1, h2, h3, p, button, label, th, td, .chip, .alert, .metric strong, .metric .label')].filter((el) => {
+      const st = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0 && (el.innerText || '').trim();
+    });
+    for (const el of textEls) {
+      const st = getComputedStyle(el);
+      const fg = parseColor(st.color);
+      const bg = effectiveBg(el);
+      if (!fg || !bg) continue;
+      const ratio = contrast(fg, bg);
+      const fontSize = parseFloat(st.fontSize) || 14;
+      const isLarge = fontSize >= 24 || (fontSize >= 18.66 && parseInt(st.fontWeight, 10) >= 700);
+      const minRatio = isLarge ? 3.0 : 4.5;
+      if (ratio < minRatio) {
+        lowContrast.push({ tag: el.tagName, cls: el.className, text: el.innerText.trim().slice(0, 28), ratio: Number(ratio.toFixed(2)), minRatio });
+      }
+    }
+    if (lowContrast.length) issues.push('Low contrast (' + lowContrast.length + '): ' + JSON.stringify(lowContrast.slice(0, 5)));
+
+    return {
+      view: ${JSON.stringify(label)},
+      viewport: window.innerWidth + 'x' + window.innerHeight,
+      overflowPx: overflow,
+      visibleControls: controls.length,
+      unlabeledCount: unlabeled.length,
+      smallTargetCount: smallTargets.length,
+      lowContrastCount: lowContrast.length,
+      lowContrastSamples: lowContrast.slice(0, 5),
+      liveRegionPresent: Boolean(document.querySelector('#toast[role="status"][aria-live="polite"]')),
+      issues,
+    };
+  })()`);
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  let jsonOut = null;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--json-out') jsonOut = args[++i];
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-browser-m8-'));
+  const dbPath = path.join(tmpDir, 'browser_e2e.db');
+  const uploadDir = path.join(tmpDir, 'uploads');
+  const chromeProfile = path.join(tmpDir, 'chrome-profile');
+  fs.mkdirSync(uploadDir, { recursive: true });
+  fs.mkdirSync(chromeProfile, { recursive: true });
+
+  const port = await getFreePort();
+  const serverEnv = {
+    ...process.env,
+    PYTHONPATH: path.join(REPO_ROOT, '.venv/lib/python3.14/site-packages') + path.delimiter + REPO_ROOT,
+    SKILLGRAPH_ENV: 'development',
+    SKILLGRAPH_DB: dbPath,
+    SKILLGRAPH_UPLOAD_DIR: uploadDir,
+    SKILLGRAPH_SIGNING_KEY: 'synthetic-browser-verification-signing-key-32chars',
+    SKILLGRAPH_ENABLE_DEMO: 'true',
+    SKILLGRAPH_SEED_DEMO: 'true',
+    SKILLGRAPH_COOKIE_SECURE: 'false',
+    SKILLGRAPH_RATE_LIMIT_PER_MIN: '600',
+    SKILLGRAPH_AUTH_RATE_LIMIT_PER_MIN: '300',
+  };
+
+  const server = spawn(findPythonBinary(), ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(port)], {
+    cwd: REPO_ROOT,
+    env: serverEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let serverLogs = '';
+  server.stdout.on('data', (d) => { serverLogs += d.toString(); });
+  server.stderr.on('data', (d) => { serverLogs += d.toString(); });
+
+  let chrome = null;
+  let cdp = null;
+
+  try {
+    let health;
+    try {
+      health = await waitForHttp(`http://127.0.0.1:${port}/api/health`);
+    } catch (err) {
+      throw new Error(`${err.message}\nServer logs:\n${serverLogs}`);
+    }
+    if (health.ai_model_in_use !== false || health.agents_implemented !== false) {
+      throw new Error(`Unexpected health AI flags: ${JSON.stringify(health)}`);
+    }
+
+    const chromeBin = findChromeBinary();
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-sandbox',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${chromeProfile}`,
+        '--window-size=1440,900',
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+
+    const wsUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Chrome DevTools WebSocket URL timeout')), 10000);
+      chrome.stderr.on('data', (buf) => {
+        const s = String(buf);
+        const m = s.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      chrome.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Chrome exited prematurely with code ${code}`));
+      });
+    });
+
+    // Attach to a page target via HTTP /json/list
+    const devBase = wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '');
+    const targets = await httpGetJson(`${devBase}/json/list`);
+    const pageTarget = targets.find((t) => t.type === 'page') || targets[0];
+    if (!pageTarget?.webSocketDebuggerUrl) throw new Error('No Chrome page target found');
+
+    cdp = new CDPClient(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    const baseUrl = `http://127.0.0.1:${port}`;
+    await cdp.send('Page.navigate', { url: baseUrl });
+    await waitForSelector(cdp, 'form[data-form="login"]');
+
+    const a11yAudits = [];
+    a11yAudits.push(await runA11yAudit(cdp, 'login_desktop'));
+
+    // 1. Login as synthetic Student via UI quick-demo button + form submit
+    await clickSelector(cdp, 'button.account[data-email="rahul@northstar.demo"]');
+    await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
+    await waitForSelector(cdp, 'nav.nav');
+    const storageCheck = await cdp.eval(`({ localLen: localStorage.length, sessionLen: sessionStorage.length })`);
+    if (storageCheck.localLen !== 0 || storageCheck.sessionLen !== 0) {
+      throw new Error(`Browser token storage non-empty: ${JSON.stringify(storageCheck)}`);
+    }
+
+    // Keyboard focus & skip-link test
+    await cdp.eval(`document.querySelector('.skip-link').focus()`);
+    const skipFocused = await cdp.eval(`document.activeElement?.className`);
+    await clickSelector(cdp, '.skip-link');
+    const mainFocused = await cdp.eval(`document.activeElement?.tagName`);
+
+    a11yAudits.push(await runA11yAudit(cdp, 'student_overview_desktop'));
+
+    // Navigate to Skill Passport & submit evidence flow as Student
+    await clickSelector(cdp, 'nav.nav button[data-nav="profile"]');
+    await waitForSelector(cdp, 'form[data-form="evidence"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'student_passport_desktop'));
+    await setValue(cdp, 'form[data-form="evidence"] input[name="skill"]', 'SQL');
+    await setValue(cdp, 'form[data-form="evidence"] input[name="title"]', 'Indexed Postgres Query Project');
+    await setValue(cdp, 'form[data-form="evidence"] textarea[name="details"]', 'Built synthetic B-tree and EXPLAIN verification suite.');
+    await clickSelector(cdp, 'form[data-form="evidence"] button[type="submit"]');
+    await delay(400);
+
+    // Check Opportunities & Skill Gaps
+    await clickSelector(cdp, 'nav.nav button[data-nav="jobs"]');
+    await waitForSelector(cdp, 'form[data-form="filter-jobs"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'student_jobs_desktop'));
+
+    await clickSelector(cdp, 'nav.nav button[data-nav="gaps"]');
+    await waitForSelector(cdp, 'form[data-form="create-learning-action"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'student_gaps_desktop'));
+
+    await clickSelector(cdp, 'nav.nav button[data-nav="placement"]');
+    await waitForSelector(cdp, '#main-content h1');
+    a11yAudits.push(await runA11yAudit(cdp, 'student_placement_desktop'));
+
+    // Responsive mobile viewport test (390x844)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await delay(150);
+    a11yAudits.push(await runA11yAudit(cdp, 'student_placement_mobile'));
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    // Logout & verify return to login screen
+    await clickSelector(cdp, 'button[data-action="logout"]');
+    await waitForSelector(cdp, 'form[data-form="login"]');
+
+    // Trigger invalid login error state & check live region error announcement (#toast)
+    await setValue(cdp, 'form[data-form="login"] input[name="email"]', 'nobody@example.invalid');
+    await setValue(cdp, 'form[data-form="login"] input[name="password"]', 'wrongpassword123');
+    await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
+    await delay(400);
+    const errorBannerText = await cdp.eval(`document.querySelector('#toast')?.innerText?.trim() || ''`);
+
+    // 2. Officer workflow
+    await clickSelector(cdp, 'button.account[data-email="officer@northstar.demo"]');
+    await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
+    await waitForSelector(cdp, 'nav.nav');
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_overview_desktop'));
+
+    await clickSelector(cdp, 'nav.nav button[data-nav="reviews"]');
+    await waitForSelector(cdp, 'form[data-form="filter-reviews"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_reviews_desktop'));
+
+    await clickSelector(cdp, 'nav.nav button[data-nav="drives"]');
+    await waitForSelector(cdp, 'form[data-form="create-job"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_drives_desktop'));
+
+    await clickSelector(cdp, 'nav.nav button[data-nav="applications"]');
+    await waitForSelector(cdp, 'form[data-form="filter-officer-apps"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_applications_desktop'));
+
+    await clickSelector(cdp, 'button[data-action="logout"]');
+    await waitForSelector(cdp, 'form[data-form="login"]');
+
+    // 3. Recruiter workflow & privacy boundary check
+    await clickSelector(cdp, 'button.account[data-email="recruiter@northstar.demo"]');
+    await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
+    await waitForSelector(cdp, 'nav.nav');
+    await clickSelector(cdp, 'nav.nav button[data-nav="candidates"]');
+    await waitForSelector(cdp, 'form[data-form="filter-candidates"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'recruiter_candidates_desktop'));
+    const recruiterText = await cdp.eval(`document.body.innerText`);
+    const privacyLeaks = ['internal_notes', 'compensation_summary', 'verified_by', 'officer@northstar.demo'].filter((tok) =>
+      recruiterText.includes(tok)
+    );
+
+    const a11yIssues = a11yAudits.flatMap((a) => a.issues.map((i) => `${a.view}: ${i}`));
+    const result = {
+      status:
+        cdp.consoleErrors.length === 0 &&
+        cdp.pageErrors.length === 0 &&
+        cdp.failedRequests.length === 0 &&
+        privacyLeaks.length === 0 &&
+        a11yIssues.length === 0 &&
+        errorBannerText.length > 0
+          ? 'PASS'
+          : 'FAIL',
+      chrome_version: chromeBin,
+      executed_at: new Date().toISOString(),
+      journeys: {
+        student_login_evidence_jobs_gaps_logout: true,
+        officer_review_and_operations: true,
+        recruiter_privacy_boundary: true,
+        invalid_login_error_banner: errorBannerText,
+        skip_link_focus_transition: { skipFocused, mainFocused },
+        storage_token_check: storageCheck,
+      },
+      privacy_leaks: privacyLeaks,
+      console_errors: cdp.consoleErrors,
+      page_errors: cdp.pageErrors,
+      server_5xx_responses: cdp.failedRequests,
+      a11y_automated_summary: {
+        views_checked: a11yAudits.length,
+        issue_count: a11yIssues.length,
+        issues: a11yIssues,
+        views: a11yAudits,
+        note: 'Automated Chrome/DOM/computed-contrast WCAG 2.2 AA check; manual assistive-technology (VoiceOver/NVDA) testing still required separately.',
+      },
+    };
+
+    const output = JSON.stringify(result, null, 2);
+    if (jsonOut) fs.writeFileSync(jsonOut, output + '\n', 'utf8');
+    console.log(output);
+    process.exitCode = result.status === 'PASS' ? 0 : 1;
+  } finally {
+    if (cdp) await cdp.close();
+    if (chrome) chrome.kill('SIGTERM');
+    server.kill('SIGTERM');
+    await delay(250);
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {}
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

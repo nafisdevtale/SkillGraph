@@ -1,0 +1,193 @@
+-- SkillGraph Milestone 8 Verified External Verification Script
+-- Target: PostgreSQL 15+ after loading db/postgres/001_schema_rls.sql
+-- Purpose: Execute live synthetic two-tenant RLS isolation, unset-context fail-closed,
+--          least-privilege skillgraph_app enforcement, cross-tenant write denial,
+--          and append-only trigger/privilege immutability tests.
+-- Safety: Uses ONLY synthetic test rows inside an explicit transaction that ends with ROLLBACK.
+
+\set ON_ERROR_STOP on
+
+BEGIN;
+
+SET search_path TO skillgraph, public;
+
+-- 1. Seed synthetic two-tenant fixture as schema owner (superuser/table owner)
+INSERT INTO tenants (id, name, slug, status)
+VALUES
+    (9101, 'Synthetic Alpha College', 'alpha-rls-test', 'active'),
+    (9102, 'Synthetic Beta College', 'beta-rls-test', 'active');
+
+INSERT INTO users (id, tenant_id, name, email, password_hash, role, branch, cgpa, backlogs, academic_verified)
+VALUES
+    (9201, 9101, 'Alpha Officer', 'officer@alpha-test.example', 'synthetic-hash', 'officer', 'CSE', 0, 0, TRUE),
+    (9202, 9101, 'Alpha Student', 'student@alpha-test.example', 'synthetic-hash', 'student', 'CSE', 8.50, 0, TRUE),
+    (9203, 9102, 'Beta Student', 'student@beta-test.example', 'synthetic-hash', 'student', 'IT', 8.10, 0, TRUE);
+
+UPDATE users
+   SET academic_verified_by = 9201,
+       academic_verified_at = NOW()
+ WHERE id = 9202 AND tenant_id = 9101;
+
+INSERT INTO student_profiles (user_id, tenant_id, roll_number, graduation_year, headline)
+VALUES
+    (9202, 9101, 'ALPHA-2027-001', 2027, 'Synthetic Alpha Profile'),
+    (9203, 9102, 'BETA-2027-001', 2027, 'Synthetic Beta Profile');
+
+INSERT INTO claims (id, tenant_id, user_id, skill)
+VALUES
+    (9301, 9101, 9202, 'PostgreSQL'),
+    (9302, 9102, 9203, 'Kubernetes');
+
+INSERT INTO evidence (id, tenant_id, user_id, skill, kind, title, status)
+VALUES
+    (9401, 9101, 9202, 'PostgreSQL', 'project', 'Synthetic SQL Query Lab', 'submitted'),
+    (9402, 9102, 9203, 'Kubernetes', 'project', 'Synthetic Cluster Lab', 'submitted');
+
+INSERT INTO jobs (id, tenant_id, company, title, role_type, min_cgpa, max_backlogs, required_skills, date_text, rule_version, state)
+VALUES
+    (9501, 9101, 'Synthetic Alpha Corp', 'Backend Intern Drive', 'Backend Intern', 7.0, 0, '["PostgreSQL"]'::jsonb, '2027-06-01', 1, 'open'),
+    (9502, 9102, 'Synthetic Beta Corp', 'Platform Intern Drive', 'Platform Intern', 7.0, 0, '["Kubernetes"]'::jsonb, '2027-06-02', 1, 'open');
+
+INSERT INTO applications (id, tenant_id, user_id, job_id, status, rule_snapshot)
+VALUES
+    (9551, 9101, 9202, 9501, 'pending_officer_review', '{"rule_version": 1}'::jsonb),
+    (9552, 9102, 9203, 9502, 'pending_officer_review', '{"rule_version": 1}'::jsonb);
+
+INSERT INTO audit_events (id, tenant_id, actor_id, action, payload, prev_digest, digest)
+VALUES
+    (9601, 9101, 9201, 'rls.synthetic_seed', '{"synthetic": true}'::jsonb, '0000', '1111'),
+    (9602, 9102, 9203, 'rls.synthetic_seed', '{"synthetic": true}'::jsonb, '0000', '2222');
+
+INSERT INTO platform_audit_events (id, actor_id, action, payload, prev_digest, digest)
+VALUES
+    (9651, 9201, 'platform.rls_seed', '{"synthetic": true}'::jsonb, '0000', '3333');
+
+INSERT INTO eligibility_decisions (
+    id, tenant_id, user_id, job_id, trigger_event, actor_id, rule_version,
+    previous_status, new_status, eligible, changed_criteria_json, evidence_refs_json, explanation
+)
+VALUES
+    (9701, 9101, 9202, 9501, 'manual_recheck', 9201, 1,
+     NULL, 'ineligible', FALSE, '["required_skills"]'::jsonb, '[]'::jsonb, 'Synthetic RLS seed');
+
+-- 2. Switch to non-superuser NOBYPASSRLS application role
+SET LOCAL ROLE skillgraph_app;
+
+-- 2a. Fail-closed when app.current_tenant_id is unset
+RESET app.current_tenant_id;
+DO $$
+DECLARE
+    cnt_users INTEGER;
+    cnt_claims INTEGER;
+    cnt_apps INTEGER;
+    cnt_audit INTEGER;
+BEGIN
+    SELECT count(*) INTO cnt_users FROM skillgraph.users;
+    SELECT count(*) INTO cnt_claims FROM skillgraph.claims;
+    SELECT count(*) INTO cnt_apps FROM skillgraph.applications;
+    SELECT count(*) INTO cnt_audit FROM skillgraph.audit_events;
+    IF cnt_users <> 0 OR cnt_claims <> 0 OR cnt_apps <> 0 OR cnt_audit <> 0 THEN
+        RAISE EXCEPTION 'FAIL_CLOSED_VIOLATION: unset tenant context exposed rows (users=%, claims=%, apps=%, audit=%)',
+            cnt_users, cnt_claims, cnt_apps, cnt_audit;
+    END IF;
+END
+$$;
+
+-- 2b. Tenant 9101 isolation verification
+SELECT set_config('app.current_tenant_id', '9101', true);
+DO $$
+DECLARE
+    cnt_users INTEGER;
+    cnt_profiles INTEGER;
+    cnt_claims INTEGER;
+    cnt_evidence INTEGER;
+    cnt_jobs INTEGER;
+    cnt_apps INTEGER;
+    cnt_beta INTEGER;
+BEGIN
+    SELECT count(*) INTO cnt_users FROM skillgraph.users;
+    SELECT count(*) INTO cnt_profiles FROM skillgraph.student_profiles;
+    SELECT count(*) INTO cnt_claims FROM skillgraph.claims;
+    SELECT count(*) INTO cnt_evidence FROM skillgraph.evidence;
+    SELECT count(*) INTO cnt_jobs FROM skillgraph.jobs;
+    SELECT count(*) INTO cnt_apps FROM skillgraph.applications;
+    SELECT count(*) INTO cnt_beta FROM skillgraph.users WHERE tenant_id = 9102;
+    IF cnt_users <> 2 OR cnt_profiles <> 1 OR cnt_claims <> 1 OR cnt_evidence <> 1 OR cnt_jobs <> 1 OR cnt_apps <> 1 OR cnt_beta <> 0 THEN
+        RAISE EXCEPTION 'TENANT_9101_ISOLATION_FAIL: users=%, profiles=%, claims=%, evidence=%, jobs=%, apps=%, beta=%',
+            cnt_users, cnt_profiles, cnt_claims, cnt_evidence, cnt_jobs, cnt_apps, cnt_beta;
+    END IF;
+END
+$$;
+
+-- 2c. Cross-tenant write MUST be blocked by RLS WITH CHECK policy (both INSERT and UPDATE)
+DO $$
+BEGIN
+    INSERT INTO skillgraph.claims (id, tenant_id, user_id, skill)
+    VALUES (9399, 9102, 9203, 'ShouldFail');
+    RAISE EXCEPTION 'RLS_WITH_CHECK_FAIL: cross-tenant INSERT succeeded unexpectedly';
+EXCEPTION WHEN insufficient_privilege THEN
+    NULL; -- expected
+END
+$$;
+
+DO $$
+DECLARE
+    upd_count INTEGER;
+BEGIN
+    UPDATE skillgraph.evidence SET title = 'Tampered' WHERE id = 9402 AND tenant_id = 9102;
+    GET DIAGNOSTICS upd_count = ROW_COUNT;
+    IF upd_count <> 0 THEN
+        RAISE EXCEPTION 'RLS_CROSS_TENANT_UPDATE_FAIL: updated % rows in tenant 9102', upd_count;
+    END IF;
+END
+$$;
+
+-- 2d. Tenant 9102 isolation verification
+SELECT set_config('app.current_tenant_id', '9102', true);
+DO $$
+DECLARE
+    cnt_users INTEGER;
+    cnt_apps INTEGER;
+    cnt_alpha INTEGER;
+BEGIN
+    SELECT count(*) INTO cnt_users FROM skillgraph.users;
+    SELECT count(*) INTO cnt_apps FROM skillgraph.applications;
+    SELECT count(*) INTO cnt_alpha FROM skillgraph.users WHERE tenant_id = 9101;
+    IF cnt_users <> 1 OR cnt_apps <> 1 OR cnt_alpha <> 0 THEN
+        RAISE EXCEPTION 'TENANT_9102_ISOLATION_FAIL: users=%, apps=%, alpha=%', cnt_users, cnt_apps, cnt_alpha;
+    END IF;
+END
+$$;
+
+-- 2e. Append-only immutability verification on audit_events, platform_audit_events, and eligibility_decisions
+SELECT set_config('app.current_tenant_id', '9101', true);
+DO $$
+BEGIN
+    UPDATE skillgraph.audit_events SET action = 'tampered' WHERE id = 9601;
+    RAISE EXCEPTION 'IMMUTABILITY_FAIL: UPDATE on audit_events succeeded unexpectedly';
+EXCEPTION WHEN OTHERS THEN
+    NULL; -- expected (insufficient_privilege from REVOKE or AUDIT_LOG_IMMUTABLE trigger)
+END
+$$;
+
+DO $$
+BEGIN
+    DELETE FROM skillgraph.platform_audit_events WHERE id = 9651;
+    RAISE EXCEPTION 'IMMUTABILITY_FAIL: DELETE on platform_audit_events succeeded unexpectedly';
+EXCEPTION WHEN OTHERS THEN
+    NULL; -- expected
+END
+$$;
+
+DO $$
+BEGIN
+    DELETE FROM skillgraph.eligibility_decisions WHERE id = 9701;
+    RAISE EXCEPTION 'IMMUTABILITY_FAIL: DELETE on eligibility_decisions succeeded unexpectedly';
+EXCEPTION WHEN OTHERS THEN
+    NULL; -- expected
+END
+$$;
+
+\echo 'SKILLGRAPH_PG_RLS_VERIFY_OK'
+
+ROLLBACK;

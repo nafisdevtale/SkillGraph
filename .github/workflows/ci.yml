@@ -1,0 +1,169 @@
+name: SkillGraph CI Verification & Release Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-test-and-static:
+    name: Python tests, JS syntax, SQLite integrity & SBOM parity
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c49c793f58a5414341f78a1e9a73b # v5.4.0
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@39370e3970a6d050b480ffad3ff03e8c4d9f537a # v4.1.0
+        with:
+          node-version: "22"
+      - name: Install pinned dependencies
+        run: python -m pip install --no-cache-dir -r requirements.lock
+      - name: Syntax check frontend JS
+        run: node --check web/app.js
+      - name: Verify SQLite migration & integrity on disposable copy
+        run: |
+          python scripts/migrate.py upgrade
+          python scripts/migrate.py status
+      - name: Run full pytest suite
+        run: python -m pytest tests -v
+      - name: Verify SBOM and lockfile parity
+        run: python scripts/generate_sbom.py --check
+      - name: Run offline release-candidate checks
+        run: python scripts/verify_local_rc.py --skip-backups --skip-live-db
+      - name: Validate Docker Compose manifest with synthetic CI env vars
+        env:
+          SKILLGRAPH_SIGNING_KEY: ci-synthetic-signing-key-minimum-32-characters-long
+          POSTGRES_PASSWORD: ci_synthetic_postgres_password
+        run: docker compose config --quiet
+
+  dependency-cve-scan:
+    name: Locked dependency CVE scan (pip-audit)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c49c793f58a5414341f78a1e9a73b # v5.4.0
+        with:
+          python-version: "3.14"
+      - name: Run pip-audit against requirements.lock
+        run: |
+          python -m pip install --no-cache-dir pip-audit
+          pip-audit -r requirements.lock --format json -o pip-audit.json
+          pip-audit -r requirements.lock
+
+  postgres-rls-verify:
+    name: PostgreSQL 16 DDL migration & two-tenant RLS isolation
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: skillgraph_rls_verify
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_synthetic_postgres_password
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 127.0.0.1:5432:5432
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install postgresql-client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+      - name: Apply PostgreSQL DDL and execute synthetic RLS harness
+        env:
+          PGPASSWORD: ci_synthetic_postgres_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d skillgraph_rls_verify -v ON_ERROR_STOP=1 -f db/postgres/001_schema_rls.sql
+          psql -h 127.0.0.1 -U postgres -d skillgraph_rls_verify -v ON_ERROR_STOP=1 -f scripts/verify_postgres_rls.sql
+
+  docker-runtime-smoke:
+    name: Docker build, hardened non-root runtime & health probe
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build production container image
+        run: docker build -t skillgraph:ci-smoke .
+      - name: Verify non-root user and fail-closed startup without signing key
+        run: |
+          docker run --rm skillgraph:ci-smoke id
+          if docker run --rm skillgraph:ci-smoke python -c "from app.config import load_settings, validate_production_config; validate_production_config(load_settings())"; then
+            echo "ERROR: Expected fail-closed exception when SKILLGRAPH_SIGNING_KEY is unset"
+            exit 1
+          fi
+      - name: Verify read-only container runtime, health, ready, 403 register and graceful shutdown
+        run: |
+          docker volume create sg_ci_data
+          CID=$(docker run -d --read-only --tmpfs /tmp --cap-drop=ALL --security-opt no-new-privileges:true -v sg_ci_data:/data -e SKILLGRAPH_SIGNING_KEY="ci-synthetic-signing-key-minimum-32-characters-long" skillgraph:ci-smoke)
+          trap "docker stop -t 15 $CID >/dev/null 2>&1 || true; docker rm -f $CID >/dev/null 2>&1 || true; docker volume rm sg_ci_data >/dev/null 2>&1 || true" EXIT
+          for i in $(seq 1 25); do
+            docker exec "$CID" python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready')" >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec "$CID" python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/health').read().decode())"
+          docker exec "$CID" python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready').read().decode())"
+          docker exec "$CID" python -c "import json,urllib.request,urllib.error; req=urllib.request.Request('http://127.0.0.1:8000/api/auth/register', data=json.dumps({'tenant_id':1,'name':'Synthetic Student','email':'student@synthetic.edu','password':'StrongPassword123!','branch':'Computer Engineering'}).encode(), headers={'Content-Type':'application/json'}, method='POST'); exec('try:\n urllib.request.urlopen(req); raise SystemExit(1)\nexcept urllib.error.HTTPError as e:\n assert e.code == 403, e.code; print(\"register_403_ok\")')"
+          docker stop -t 15 "$CID"
+
+  browser-e2e-and-a11y:
+    name: Real Chromium E2E workflows & automated WCAG 2.2 AA check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c49c793f58a5414341f78a1e9a73b # v5.4.0
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@39370e3970a6d050b480ffad3ff03e8c4d9f537a # v4.1.0
+        with:
+          node-version: "22"
+      - name: Install pinned Python dependencies & resolve browser path
+        run: |
+          python -m pip install --no-cache-dir -r requirements.lock
+          CHROME_PATH="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$CHROME_PATH" ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends chromium
+            CHROME_PATH="$(command -v chromium || command -v chromium-browser)"
+          fi
+          echo "CHROME_BIN=$CHROME_PATH" >> "$GITHUB_ENV"
+          echo "PYTHON_BIN=$(command -v python)" >> "$GITHUB_ENV"
+      - name: Run headless Chrome E2E & WCAG 2.2 AA check
+        run: node scripts/verify_browser_e2e.mjs
+
+  release-gate:
+    name: Fail-closed release gate evaluation
+    runs-on: ubuntu-24.04
+    needs:
+      - python-test-and-static
+      - dependency-cve-scan
+      - postgres-rls-verify
+      - docker-runtime-smoke
+      - browser-e2e-and-a11y
+    if: >-
+      needs.python-test-and-static.result == 'success' &&
+      needs.dependency-cve-scan.result == 'success' &&
+      needs.postgres-rls-verify.result == 'success' &&
+      needs.docker-runtime-smoke.result == 'success' &&
+      needs.browser-e2e-and-a11y.result == 'success'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c49c793f58a5414341f78a1e9a73b # v5.4.0
+        with:
+          python-version: "3.14"
+      - name: Enforce local synthetic RC gate and confirm pilot/production remain blocked
+        run: |
+          python scripts/evaluate_release_gate.py --target-scope local_synthetic_rc
+          if python scripts/evaluate_release_gate.py --target-scope institutional_pilot >/dev/null; then
+            echo "ERROR: institutional_pilot gate must fail closed without legal & institutional sign-off"
+            exit 1
+          fi
+          if python scripts/evaluate_release_gate.py --target-scope public_production >/dev/null; then
+            echo "ERROR: public_production gate must fail closed without legal, audit anchoring & IP clearance"
+            exit 1
+          fi

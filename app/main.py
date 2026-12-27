@@ -1,505 +1,5243 @@
-"""SkillGraph QUASAR PS03 demonstrator.
+"""SkillGraph Proof-to-Opportunity API.
 
-This is intentionally a traceable, human-in-the-loop MVP, not a production
-recruitment decision system. All seeded personas and evidence are synthetic.
+Human-reviewed, tenant-scoped competency and placement workflow.
+No mandatory external AI APIs are used; autonomous agentic scoring is disabled.
 """
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
 import json
-import os
 import random
 import re
 import secrets
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .store import as_dict, connection, init_db, log_event, pw_check, utc_now
+from . import store
+from .config import load_settings, validate_production_config
+from .migrations import MIGRATIONS, get_applied_migrations
+from .security import (
+    configure_logging,
+    log_structured,
+    pw_check,
+    pw_hash,
+    pw_needs_rehash,
+    rate_limiter,
+    validate_https_url,
+    validate_password_strength,
+    validate_upload,
+)
+from .store import as_dict, connection, init_db, log_event, log_platform_event, utc_now, verify_platform_audit
+
+_BOOT_CFG = load_settings()
+configure_logging(_BOOT_CFG.log_format)
+
+SESSION_COOKIE = "sg_session"
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{1,48}[a-z0-9]$")
+_DUMMY_PW_HASH = pw_hash("Constant-Time-Dummy-Value!99")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Redirect blocked", headers, fp)
+
+
+def _normalize_skill(raw: str) -> str:
+    return re.sub(r"\s+", " ", raw.strip())
+
+
+def _upsert_claim(c, tenant_id: int, user_id: int, raw_skill: str) -> str:
+    norm = _normalize_skill(raw_skill)
+    row = c.execute(
+        "SELECT skill FROM claims WHERE tenant_id=? AND user_id=? AND LOWER(TRIM(skill))=LOWER(?)",
+        (tenant_id, user_id, norm),
+    ).fetchone()
+    if row:
+        return row["skill"]
+    c.execute(
+        "INSERT OR IGNORE INTO claims(tenant_id, user_id, skill, created_at) VALUES (?, ?, ?, ?)",
+        (tenant_id, user_id, norm, utc_now()),
+    )
+    return norm
+
+
+def _audit_for_actor(c, role: str, tenant_id: int, actor_id: int, action: str, data: dict) -> None:
+    if role == "platform_admin":
+        log_platform_event(c, actor_id, action, data)
+    else:
+        log_event(c, tenant_id, actor_id, action, data)
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    cl_raw = request.headers.get("Content-Length")
+    if cl_raw is not None:
+        try:
+            if int(cl_raw) > max_bytes:
+                raise HTTPException(413, f"Uploaded payload exceeds limit of {max_bytes} bytes")
+        except ValueError:
+            raise HTTPException(400, "Invalid Content-Length header")
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(413, f"Uploaded payload exceeds limit of {max_bytes} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    cfg = validate_production_config(load_settings())
+    configure_logging(cfg.log_format)
+    store.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     init_db()
+    log_structured(
+        "info",
+        "app.startup",
+        env=cfg.env,
+        enable_demo=cfg.enable_demo,
+        ai_model_in_use=False,
+        agents_implemented=False,
+    )
     yield
 
-app = FastAPI(title='SkillGraph QUASAR Prototype',version='0.1.0',description='Human-reviewed, tenant-scoped proof-to-placement demonstrator', lifespan=lifespan)
-SECRET = os.environ.get('SKILLGRAPH_SIGNING_KEY') or secrets.token_urlsafe(48)
-WEB = Path(__file__).resolve().parents[1] / 'web'
-app.mount('/assets', StaticFiles(directory=WEB), name='assets')
 
-@app.get('/', include_in_schema=False)
-def home():
-    return FileResponse(WEB / 'index.html')
+app = FastAPI(
+    title="SkillGraph API",
+    version="0.2.0",
+    description="Human-reviewed, tenant-scoped proof-to-placement platform (AI agents disabled).",
+    lifespan=lifespan,
+    docs_url="/docs" if _BOOT_CFG.expose_docs else None,
+    redoc_url="/redoc" if _BOOT_CFG.expose_docs else None,
+    openapi_url="/openapi.json" if _BOOT_CFG.expose_docs else None,
+)
 
-def issue_token(uid):
-    payload = base64.urlsafe_b64encode(json.dumps({'uid':uid,'exp':int(time.time())+3600*8}).encode()).rstrip(b'=').decode()
-    sig = hmac.new(SECRET.encode(),payload.encode(),hashlib.sha256).hexdigest()
-    return f'{payload}.{sig}'
+if _BOOT_CFG.allowed_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(_BOOT_CFG.allowed_origins),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Filename", "X-Request-ID"],
+    )
 
-def principal(authorization: str | None = Header(default=None)):
-    if not authorization or not authorization.startswith('Bearer '):
-        raise HTTPException(401,'Please sign in')
+WEB = Path(__file__).resolve().parents[1] / "web"
+app.mount("/assets", StaticFiles(directory=WEB), name="assets")
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _security_headers(response: Response, path: str, cookie_secure: bool, req_id: str) -> None:
+    response.headers["X-Request-ID"] = req_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'; "
+        "form-action 'self'"
+    )
+    if cookie_secure:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+
+
+@app.middleware("http")
+async def security_and_logging_middleware(request: Request, call_next):
+    cfg = load_settings()
+    req_id = (request.headers.get("X-Request-ID") or str(uuid.uuid4()))[:64]
+    request.state.request_id = req_id
+    path = request.url.path
+    start = time.monotonic()
+
+    if path.startswith("/api/") and not path.startswith("/api/health"):
+        ip = _client_ip(request)
+        bucket = "auth" if path.startswith("/api/auth/") else "api"
+        limit = cfg.auth_rate_limit_per_min if bucket == "auth" else cfg.rate_limit_per_min
+        allowed, retry_after = rate_limiter.allow(bucket, ip, limit, window_seconds=60)
+        if not allowed:
+            resp = JSONResponse(
+                status_code=429,
+                content={"detail": "Too many requests. Please try again later.", "request_id": req_id},
+                headers={"Retry-After": str(retry_after)},
+            )
+            _security_headers(resp, path, cfg.cookie_secure, req_id)
+            return resp
+
     try:
-        payload,sig=authorization[7:].split('.',1)
-        if not hmac.compare_digest(sig,hmac.new(SECRET.encode(),payload.encode(),hashlib.sha256).hexdigest()): raise ValueError()
-        data=json.loads(base64.urlsafe_b64decode(payload+'='*(-len(payload)%4)))
-        if int(data['exp']) < time.time(): raise ValueError()
+        response = await call_next(request)
+    except Exception as exc:
+        log_structured(
+            "error",
+            "http.unhandled_error",
+            request_id=req_id,
+            method=request.method,
+            path=path,
+            error_type=type(exc).__name__,
+        )
+        resp = JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": req_id},
+        )
+        _security_headers(resp, path, cfg.cookie_secure, req_id)
+        return resp
+
+    duration_ms = round((time.monotonic() - start) * 1000, 2)
+    _security_headers(response, path, cfg.cookie_secure, req_id)
+    log_structured(
+        "info",
+        "http.request",
+        request_id=req_id,
+        method=request.method,
+        path=path,
+        status=response.status_code,
+        duration_ms=duration_ms,
+    )
+    return response
+
+
+@app.get("/", include_in_schema=False)
+def home():
+    return FileResponse(WEB / "index.html")
+
+
+def _sign_token(uid: int, jti: str, exp: int, secret_key: str) -> str:
+    payload = (
+        base64.urlsafe_b64encode(
+            json.dumps({"uid": uid, "jti": jti, "exp": exp}, separators=(",", ":")).encode("utf-8")
+        )
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    sig = hmac.new(secret_key.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _create_session(c, user_id: int, tenant_id: int, request: Request) -> tuple[str, str, str]:
+    cfg = load_settings()
+    jti = secrets.token_urlsafe(24)
+    csrf_token = secrets.token_urlsafe(24)
+    now_dt = datetime.now(timezone.utc)
+    exp_dt = now_dt + timedelta(seconds=cfg.session_ttl_seconds)
+    ip = _client_ip(request)[:64]
+    ua = (request.headers.get("User-Agent") or "")[:200]
+    c.execute(
+        "INSERT INTO sessions (jti, user_id, tenant_id, csrf_token, created_at, expires_at, ip_addr, user_agent) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            jti,
+            user_id,
+            tenant_id,
+            csrf_token,
+            now_dt.isoformat(timespec="seconds"),
+            exp_dt.isoformat(timespec="seconds"),
+            ip,
+            ua,
+        ),
+    )
+    token = _sign_token(user_id, jti, int(exp_dt.timestamp()), cfg.effective_signing_key)
+    return token, csrf_token, jti
+
+
+def principal(
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
+    cfg = load_settings()
+    auth_mode = ""
+    raw_token = ""
+    if authorization and authorization.startswith("Bearer "):
+        raw_token = authorization[7:].strip()
+        auth_mode = "bearer"
+    elif request.cookies.get(SESSION_COOKIE):
+        raw_token = request.cookies.get(SESSION_COOKIE, "").strip()
+        auth_mode = "cookie"
+    else:
+        raise HTTPException(401, "Please sign in")
+
+    try:
+        payload, sig = raw_token.split(".", 1)
+        expected_sig = hmac.new(
+            cfg.effective_signing_key.encode("utf-8"),
+            payload.encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            raise ValueError("bad_sig")
+        data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        if int(data["exp"]) < time.time():
+            raise ValueError("expired")
+        uid = int(data["uid"])
+        jti = str(data["jti"])
+        now = utc_now()
         with connection() as c:
-            u=c.execute('SELECT id,tenant_id,name,email,role,branch,cgpa,backlogs,github_consent,share_with_recruiters FROM users WHERE id=?',(int(data['uid']),)).fetchone()
-        if not u: raise ValueError()
-        return as_dict(u)
-    except (ValueError,KeyError,TypeError,UnicodeDecodeError):
-        raise HTTPException(401,'Invalid or expired session')
+            sess = c.execute(
+                "SELECT jti, user_id, tenant_id, csrf_token, expires_at, revoked_at "
+                "FROM sessions WHERE jti=? AND user_id=?",
+                (jti, uid),
+            ).fetchone()
+            if not sess or sess["revoked_at"] is not None or sess["expires_at"] <= now:
+                raise ValueError("session_revoked")
+            u = c.execute(
+                "SELECT u.id, u.tenant_id, u.name, u.email, u.role, u.branch, u.cgpa, u.backlogs, "
+                "u.academic_verified, u.academic_verified_at, "
+                "u.github_consent, u.share_with_recruiters, u.is_active, u.erased_at, t.status AS tenant_status "
+                "FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id=?",
+                (uid,),
+            ).fetchone()
+        if not u or not u["is_active"] or u["erased_at"] is not None:
+            raise ValueError("inactive_user")
+        if u["tenant_status"] != "active" and u["role"] != "platform_admin":
+            raise HTTPException(403, "College workspace is suspended")
+    except HTTPException:
+        raise
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError, RuntimeError):
+        raise HTTPException(401, "Invalid or expired session")
+
+    if auth_mode == "cookie" and request.method in _MUTATING_METHODS:
+        csrf_header = (request.headers.get("X-CSRF-Token") or "").strip()
+        if not csrf_header or not hmac.compare_digest(csrf_header, sess["csrf_token"]):
+            raise HTTPException(403, "CSRF token missing or invalid")
+
+    user_dict = as_dict(u)
+    user_dict.pop("is_active", None)
+    user_dict.pop("erased_at", None)
+    user_dict.pop("tenant_status", None)
+    user_dict["_session_jti"] = jti
+    user_dict["_csrf_token"] = sess["csrf_token"]
+    return user_dict
+
+
+def _public_user(u: dict) -> dict:
+    return {k: v for k, v in u.items() if not k.startswith("_")}
+
 
 def role_check(u, *roles):
-    if u['role'] not in roles: raise HTTPException(403,'Not authorized for this role')
+    if u["role"] not in roles:
+        raise HTTPException(403, "Not authorized for this role")
 
-def student_scope(u, student_id):
+
+def student_scope(u, student_id: int):
+    if u["role"] in ("recruiter", "platform_admin"):
+        raise HTTPException(404, "Student not found")
+    if u["role"] == "student" and u["id"] != student_id:
+        raise HTTPException(404, "Student not found")
     with connection() as c:
-        st=c.execute('SELECT id,tenant_id,name,branch,cgpa,backlogs,share_with_recruiters FROM users WHERE id=? AND tenant_id=? AND role=?',(student_id,u['tenant_id'],'student')).fetchone()
-    if not st or (u['role']=='student' and u['id']!=student_id) or u['role']=='recruiter':
-        raise HTTPException(404,'Student not found')
+        st = c.execute(
+            "SELECT id, tenant_id, name, branch, cgpa, backlogs, academic_verified, academic_verified_at, share_with_recruiters "
+            "FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+            (student_id, u["tenant_id"]),
+        ).fetchone()
+    if not st:
+        raise HTTPException(404, "Student not found")
     return as_dict(st)
 
-def get_job(c, u, job_id):
-    row=c.execute('SELECT * FROM jobs WHERE id=? AND tenant_id=?',(job_id,u['tenant_id'])).fetchone()
-    if not row: raise HTTPException(404,'Drive not found')
-    d=as_dict(row); d['required_skills']=json.loads(d['required_skills']);return d
 
-def get_profile(c,student_id,tenant_id):
-    claims=[as_dict(r) for r in c.execute('SELECT * FROM claims WHERE user_id=? AND tenant_id=? ORDER BY skill',(student_id,tenant_id))]
-    evidences=[as_dict(r) for r in c.execute('SELECT * FROM evidence WHERE user_id=? AND tenant_id=? ORDER BY id DESC',(student_id,tenant_id))]
-    now=utc_now()
-    skills=[]
+def _parse_json_safe(raw: str | None, fallback):
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return fallback
+
+
+def get_job(c, u, job_id: int):
+    row = c.execute("SELECT * FROM jobs WHERE id=? AND tenant_id=?", (job_id, u["tenant_id"])).fetchone()
+    if not row:
+        raise HTTPException(404, "Drive not found")
+    d = as_dict(row)
+    d["required_skills"] = _parse_json_safe(d.get("required_skills"), [])
+    d["allowed_branches"] = _parse_json_safe(d.get("allowed_branches"), [])
+    d["allowed_graduation_years"] = _parse_json_safe(d.get("allowed_graduation_years"), [])
+    d["required_skill_levels"] = _parse_json_safe(d.get("required_skill_levels"), {})
+    return d
+
+
+def get_profile(c, student_id: int, tenant_id: int):
+    claims = [
+        as_dict(r)
+        for r in c.execute(
+            "SELECT * FROM claims WHERE user_id=? AND tenant_id=? ORDER BY skill",
+            (student_id, tenant_id),
+        )
+    ]
+    evidences = [
+        as_dict(r)
+        for r in c.execute(
+            "SELECT * FROM evidence WHERE user_id=? AND tenant_id=? ORDER BY id DESC",
+            (student_id, tenant_id),
+        )
+    ]
+    att_rows = [
+        as_dict(r)
+        for r in c.execute(
+            "SELECT id, evidence_id, original_filename, mime_type, size_bytes, sha256, created_at "
+            "FROM evidence_attachments WHERE tenant_id=? ORDER BY id ASC",
+            (tenant_id,),
+        )
+    ]
+    att_by_ev: dict[int, list[dict]] = {}
+    for att in att_rows:
+        att_by_ev.setdefault(att["evidence_id"], []).append(att)
+    for ev in evidences:
+        ev["attachments"] = att_by_ev.get(ev["id"], [])
+
+    now = utc_now()
+    skills = []
+    seen_skills: set[str] = set()
     for claim in claims:
-        related=[e for e in evidences if e['skill'].lower()==claim['skill'].lower()]
-        verified=[e for e in related if e['status']=='verified' and e['expires_at'] and e['expires_at']>now]
-        expired=any(e['status']=='verified' and e['expires_at'] and e['expires_at']<=now for e in related)
-        state='verified' if verified else 'expired' if expired else 'evidence-linked' if any(e['status']=='submitted' for e in related) else 'claimed'
-        skills.append({'name':claim['skill'],'state':state,'evidence_ids':[e['id'] for e in related], 'verified_by':verified[0]['verified_by'] if verified else None})
-    return skills,evidences
+        key = claim["skill"].strip().casefold()
+        if key in seen_skills:
+            continue
+        seen_skills.add(key)
+        related = [e for e in evidences if e["skill"].strip().casefold() == key]
+        verified = [e for e in related if e["status"] == "verified" and e["expires_at"] and e["expires_at"] > now]
+        expired = any(e["status"] == "verified" and e["expires_at"] and e["expires_at"] <= now for e in related)
+        state = (
+            "verified"
+            if verified
+            else "expired"
+            if expired
+            else "evidence-linked"
+            if any(e["status"] == "submitted" for e in related)
+            else "claimed"
+        )
+        skills.append(
+            {
+                "name": claim["skill"],
+                "state": state,
+                "evidence_ids": [e["id"] for e in related],
+                "verified_by": verified[0]["verified_by"] if verified else None,
+                "expires_at": verified[0]["expires_at"] if verified else None,
+            }
+        )
+    return skills, evidences
+
+
+def _safe_tenant_upload_path(tenant_id: int, stored_name: str) -> Path:
+    base = store.UPLOAD_DIR.resolve()
+    target = (base / str(tenant_id) / stored_name).resolve()
+    if not target.is_relative_to(base):
+        raise HTTPException(400, "Invalid storage path")
+    return target
+
+
+def _verify_tenant_audit(c, tenant_id: int) -> dict:
+    events = c.execute(
+        "SELECT * FROM audit_events WHERE tenant_id=? ORDER BY id ASC", (tenant_id,)
+    ).fetchall()
+    previous = "GENESIS"
+    failures = []
+    for e in events:
+        data = json.loads(e["payload"])
+        payload = json.dumps(
+            {
+                "tenant_id": e["tenant_id"],
+                "actor_id": e["actor_id"],
+                "action": e["action"],
+                "data": data,
+                "stamp": e["created_at"],
+                "prev": previous,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        if e["prev_digest"] != previous or e["digest"] != digest:
+            failures.append(e["id"])
+        previous = e["digest"]
+    return {
+        "integrity": "chain_matches" if not failures else "chain_mismatch",
+        "events_checked": len(events),
+        "failed_event_ids": failures,
+        "limitation": "Database administrators can rewrite all records and recalculate hashes; not externally anchored",
+    }
+
+
+# ---------- Pydantic Request Models ----------
 
 class Login(BaseModel):
-    email: str
-    password: str
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class RegisterInput(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    email: str = Field(min_length=5, max_length=200)
+    password: str = Field(min_length=10, max_length=128)
+    tenant_id: int = Field(ge=1)
+    branch: str = Field(default="General Engineering", min_length=2, max_length=100)
+
+
+class ChangePasswordInput(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+class ErasureInput(BaseModel):
+    password: str = Field(min_length=1, max_length=200)
+    confirmation: Literal["DELETE_MY_PERSONAL_DATA"]
+
+
 class ClaimInput(BaseModel):
-    skill: str = Field(min_length=2,max_length=70)
+    skill: str = Field(min_length=2, max_length=70)
+
+
 class EvidenceInput(BaseModel):
-    skill: str = Field(min_length=2,max_length=70)
-    kind: Literal['project','lab','certificate','github','test','mentor_attestation']
-    title: str = Field(min_length=4,max_length=150)
-    source_url: str = Field(default='',max_length=400)
-    details: str = Field(default='',max_length=1000)
+    skill: str = Field(min_length=2, max_length=70)
+    kind: Literal["project", "lab", "certificate", "github", "test", "mentor_attestation"]
+    title: str = Field(min_length=4, max_length=150)
+    source_url: str = Field(default="", max_length=400)
+    details: str = Field(default="", max_length=1000)
+    supersedes_evidence_id: int | None = Field(default=None, ge=1)
+
+
+class AttachmentJsonInput(BaseModel):
+    filename: str = Field(min_length=1, max_length=180)
+    content_type: str = Field(default="", max_length=120)
+    content_base64: str = Field(min_length=1)
+
+
 class VerifyInput(BaseModel):
-    decision: Literal['verified','rejected']
-    method: Literal['practical_challenge','mentor_assessment','lab_assessment']
-    note: str = Field(min_length=12,max_length=1000)
-    technical_understanding: int = Field(ge=0,le=4)
-    independent_execution: int = Field(ge=0,le=4)
-    validation: int = Field(ge=0,le=4)
+    decision: Literal["verified", "rejected"]
+    method: Literal["practical_challenge", "mentor_assessment", "lab_assessment"]
+    note: str = Field(min_length=12, max_length=1000)
+    technical_understanding: int = Field(ge=0, le=4)
+    independent_execution: int = Field(ge=0, le=4)
+    validation: int = Field(ge=0, le=4)
+    rubric_code: Literal[
+        "practical_competency_v1",
+        "code_modification_v1",
+        "lab_demonstration_v1",
+        "mentor_viva_v1",
+    ] = "practical_competency_v1"
+    validity_days: int = Field(default=365, ge=30, le=730)
+    reverification_note: str = Field(default="", max_length=500)
+
+
+class LearningActionCreateInput(BaseModel):
+    skill: str = Field(min_length=2, max_length=70)
+    objective: str = Field(min_length=6, max_length=200)
+    description: str = Field(default="", max_length=1000)
+    suggested_activity: str = Field(default="", max_length=400)
+    reference_resources: list[str] = Field(default_factory=list, max_length=6)
+    target_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    job_id: int | None = Field(default=None, ge=1)
+    status: Literal["planned", "in_progress", "completed", "evidence_submitted"] = "planned"
+    completion_notes: str = Field(default="", max_length=1000)
+
+
+class LearningActionUpdateInput(BaseModel):
+    objective: str | None = Field(default=None, min_length=6, max_length=200)
+    description: str | None = Field(default=None, max_length=1000)
+    suggested_activity: str | None = Field(default=None, max_length=400)
+    target_date: str | None = None
+    status: Literal["planned", "in_progress", "completed", "evidence_submitted"] | None = None
+    completion_notes: str | None = Field(default=None, max_length=1000)
+
+
+class LinkActionEvidenceInput(BaseModel):
+    evidence_id: int = Field(ge=1)
+
+
+class ActionEvidenceSubmitInput(BaseModel):
+    kind: Literal["project", "lab", "certificate", "github", "test", "mentor_attestation"]
+    title: str = Field(min_length=4, max_length=150)
+    source_url: str = Field(default="", max_length=400)
+    details: str = Field(default="", max_length=1000)
+    supersedes_evidence_id: int | None = Field(default=None, ge=1)
+
+
+class RecalculateEligibilityInput(BaseModel):
+    job_id: int | None = Field(default=None, ge=1)
+
 
 class AppealDecisionInput(BaseModel):
-    state: Literal['resolved','rejected']
-    note: str = Field(min_length=12,max_length=500)
+    state: Literal["resolved", "rejected"]
+    note: str = Field(min_length=12, max_length=500)
+
+
 class ConsentInput(BaseModel):
     github_consent: bool | None = None
     share_with_recruiters: bool | None = None
+
+
 class GithubInput(BaseModel):
     url: str
+
+
+class StudentProfileUpdateInput(BaseModel):
+    roll_number: str = Field(default="", max_length=40)
+    graduation_year: int | None = Field(default=None, ge=2020, le=2040)
+    headline: str = Field(default="", max_length=140)
+    bio: str = Field(default="", max_length=800)
+    portfolio_url: str = Field(default="", max_length=400)
+    target_roles: list[str] = Field(default_factory=list, max_length=6)
+
+
 class JobInput(BaseModel):
-    company: str = Field(min_length=2,max_length=100)
-    title: str = Field(min_length=3,max_length=100)
-    role_type: str = Field(min_length=2,max_length=40)
-    min_cgpa: float = Field(ge=0,le=10)
-    max_backlogs: int = Field(ge=0,le=20)
-    required_skills: list[str] = Field(min_length=1,max_length=12)
-    date_text: str = Field(pattern=r'^\d{4}-\d{2}-\d{2}$')
+    company: str = Field(min_length=2, max_length=100)
+    title: str = Field(min_length=3, max_length=100)
+    role_type: str = Field(min_length=2, max_length=40)
+    min_cgpa: float = Field(ge=0, le=10)
+    max_backlogs: int = Field(ge=0, le=20)
+    required_skills: list[str] = Field(min_length=1, max_length=12)
+    date_text: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    opportunity_kind: Literal["full_time", "internship"] = "full_time"
+    location: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=1000)
+    allowed_branches: list[str] = Field(default_factory=list, max_length=20)
+    allowed_graduation_years: list[int] = Field(default_factory=list, max_length=10)
+    required_skill_levels: dict[str, Literal["verified", "proficient", "advanced"]] = Field(default_factory=dict)
+    application_open_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    application_close_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+class JobStateInput(BaseModel):
+    state: Literal["upcoming", "open", "closed", "completed"]
+
 
 class RuleInput(BaseModel):
-    min_cgpa: float = Field(ge=0,le=10)
-    max_backlogs: int = Field(ge=0,le=20)
-    required_skills: list[str] = Field(min_length=1,max_length=12)
-class ApplyInput(BaseModel):
-    pass
+    min_cgpa: float = Field(ge=0, le=10)
+    max_backlogs: int = Field(ge=0, le=20)
+    required_skills: list[str] = Field(min_length=1, max_length=12)
+    allowed_branches: list[str] | None = Field(default=None, max_length=20)
+    allowed_graduation_years: list[int] | None = Field(default=None, max_length=10)
+    required_skill_levels: dict[str, Literal["verified", "proficient", "advanced"]] | None = None
+    application_open_date: str | None = None
+    application_close_date: str | None = None
+
+
+class StageTransitionInput(BaseModel):
+    to_stage: Literal[
+        "officer_screening",
+        "shortlisted",
+        "assessment",
+        "interview",
+        "final_selection",
+        "rejected",
+    ]
+    student_visible_note: str = Field(min_length=6, max_length=500)
+    internal_note: str = Field(default="", max_length=1000)
+
+
+class ScheduleCreateInput(BaseModel):
+    stage_type: Literal["assessment", "technical_interview", "hr_interview", "group_discussion"]
+    scheduled_at: str = Field(min_length=10, max_length=64)
+    location_or_link: str = Field(min_length=2, max_length=300)
+    notes: str = Field(default="", max_length=500)
+
+
+class ScheduleUpdateInput(BaseModel):
+    action: Literal["reschedule", "complete", "cancel"]
+    scheduled_at: str | None = Field(default=None, max_length=64)
+    location_or_link: str | None = Field(default=None, max_length=300)
+    reason: str = Field(default="", max_length=500)
+
+
+class OfferCreateInput(BaseModel):
+    issue_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    response_deadline: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    compensation_summary: str = Field(min_length=4, max_length=300)
+
+
+class OfferRespondInput(BaseModel):
+    decision: Literal["accept", "decline"]
+    note: str = Field(default="", max_length=500)
+
+
+class OfferVerifyOutcomeInput(BaseModel):
+    note: str = Field(min_length=6, max_length=500)
+
+
+class OfferCorrectionInput(BaseModel):
+    new_offer_status: Literal["withdrawn_by_officer", "superseded"]
+    reason: str = Field(min_length=12, max_length=500)
+
+
 class AppealInput(BaseModel):
-    reason: str = Field(min_length=12,max_length=500)
+    reason: str = Field(min_length=12, max_length=500)
+
+
 class DecisionInput(BaseModel):
-    decision: Literal['approved','rejected']
-    note: str = Field(min_length=8,max_length=500)
+    decision: Literal["approved", "rejected"]
+    note: str = Field(min_length=8, max_length=500)
+
+
 class MockInput(BaseModel):
-    role: str = Field(default='backend',max_length=50)
-    answers: dict[str,str]
-    interview_reflection: str = Field(min_length=12,max_length=1000)
+    role: str = Field(default="backend", max_length=50)
+    answers: dict[str, str]
+    interview_reflection: str = Field(min_length=12, max_length=1000)
 
-@app.get('/api/health')
+
+class MockReviewInput(BaseModel):
+    feedback: str = Field(min_length=12, max_length=1000)
+    readiness_rating: int = Field(ge=1, le=4)
+
+
+class LearningProgressInput(BaseModel):
+    skill: str = Field(min_length=2, max_length=70)
+    task_title: str = Field(min_length=4, max_length=200)
+    status: Literal["not_started", "in_progress", "completed"]
+    evidence_id: int | None = None
+    notes: str = Field(default="", max_length=500)
+
+
+class ProvisionUserInput(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    email: str = Field(min_length=5, max_length=200)
+    password: str = Field(min_length=10, max_length=128)
+    role: Literal["student", "reviewer", "officer", "recruiter"]
+    branch: str = Field(default="", max_length=100)
+    cgpa: float | None = Field(default=None, ge=0, le=10)
+    backlogs: int | None = Field(default=None, ge=0, le=20)
+    academic_verified: bool | None = None
+
+
+class VerifyAcademicsInput(BaseModel):
+    branch: str = Field(min_length=2, max_length=100)
+    cgpa: float = Field(ge=0, le=10)
+    backlogs: int = Field(ge=0, le=20)
+    note: str = Field(min_length=6, max_length=500)
+
+
+class UpdateCollegeUserInput(BaseModel):
+    is_active: bool | None = None
+    branch: str | None = Field(default=None, max_length=100)
+    cgpa: float | None = Field(default=None, ge=0, le=10)
+    backlogs: int | None = Field(default=None, ge=0, le=20)
+
+
+class CreateTenantInput(BaseModel):
+    name: str = Field(min_length=3, max_length=150)
+    slug: str = Field(min_length=3, max_length=50)
+
+
+class UpdateTenantInput(BaseModel):
+    status: Literal["active", "suspended"]
+
+
+class RetentionRunInput(BaseModel):
+    dry_run: bool = True
+
+
+# ---------- Health & Demo ----------
+
+@app.get("/api/health")
 def health():
-    return {'status':'ok','prototype':True,'ai_model_in_use':False}
+    cfg = load_settings()
+    return {
+        "status": "ok",
+        "prototype": not cfg.is_production,
+        "environment": cfg.env,
+        "ai_model_in_use": False,
+        "agents_implemented": False,
+        "ai_status": "disabled_not_implemented",
+    }
 
-@app.get('/api/demo/accounts')
+
+@app.get("/api/health/ready")
+def health_ready():
+    checks: dict[str, object] = {}
+    ready = True
+    try:
+        with connection() as c:
+            c.execute("SELECT 1").fetchone()
+            applied = get_applied_migrations(c)
+            expected_max = max(v for v, _, _ in MIGRATIONS)
+            current_max = max((m["version"] for m in applied), default=0)
+            checks["database"] = "ok"
+            checks["schema_version"] = current_max
+            checks["migrations_current"] = current_max >= expected_max
+            if not checks["migrations_current"]:
+                ready = False
+    except Exception as exc:
+        checks["database"] = f"error:{type(exc).__name__}"
+        ready = False
+
+    try:
+        store.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        probe = store.UPLOAD_DIR / f".probe_{secrets.token_hex(6)}"
+        probe.write_bytes(b"ok")
+        probe.unlink(missing_ok=True)
+        checks["upload_storage"] = "ok"
+    except OSError as exc:
+        checks["upload_storage"] = f"error:{type(exc).__name__}"
+        ready = False
+
+    checks["ai_agents"] = "disabled_not_implemented"
+    status_code = 200 if ready else 503
+    return JSONResponse(status_code=status_code, content={"ready": ready, "checks": checks})
+
+
+@app.get("/api/demo/accounts")
 def accounts():
-    # Deliberately demo-only: never expose a real accounts directory.
-    return {'password':'DemoPass123!','users':[
-        {'email':'rahul@northstar.demo','role':'student','tenant':'Northstar'},
-        {'email':'priya@northstar.demo','role':'student','tenant':'Northstar'},
-        {'email':'officer@northstar.demo','role':'officer','tenant':'Northstar'},
-        {'email':'recruiter@northstar.demo','role':'recruiter','tenant':'Northstar'},
-        {'email':'aarav@harbor.demo','role':'student','tenant':'Harbor'},
-        {'email':'officer@harbor.demo','role':'officer','tenant':'Harbor'}]}
+    cfg = load_settings()
+    if not cfg.enable_demo:
+        raise HTTPException(404, "Not found")
+    # Deliberately demo-only: disabled in production.
+    return {
+        "password": "DemoPass123!",
+        "users": [
+            {"email": "rahul@northstar.demo", "role": "student", "tenant": "Northstar"},
+            {"email": "priya@northstar.demo", "role": "student", "tenant": "Northstar"},
+            {"email": "reviewer@northstar.demo", "role": "reviewer", "tenant": "Northstar"},
+            {"email": "officer@northstar.demo", "role": "officer", "tenant": "Northstar"},
+            {"email": "admin@northstar.demo", "role": "college_admin", "tenant": "Northstar"},
+            {"email": "recruiter@northstar.demo", "role": "recruiter", "tenant": "Northstar"},
+            {"email": "aarav@harbor.demo", "role": "student", "tenant": "Harbor"},
+            {"email": "reviewer@harbor.demo", "role": "reviewer", "tenant": "Harbor"},
+            {"email": "officer@harbor.demo", "role": "officer", "tenant": "Harbor"},
+            {"email": "platform@skillgraph.demo", "role": "platform_admin", "tenant": "Platform"},
+        ],
+    }
 
-@app.post('/api/auth/login')
-def login(body: Login):
+
+@app.get("/api/public/tenants")
+def public_tenants():
+    """Public list of active college tenants for student self-registration."""
+    cfg = load_settings()
+    if not cfg.allow_self_registration:
+        return []
     with connection() as c:
-        r=c.execute('SELECT * FROM users WHERE email=?',(body.email.strip().lower(),)).fetchone()
-    if not r or not pw_check(body.password,r['password_hash']): raise HTTPException(401,'Invalid login')
-    return {'token':issue_token(r['id']),'user':{'id':r['id'],'name':r['name'],'role':r['role'],'tenant_id':r['tenant_id']}}
+        rows = c.execute(
+            "SELECT id, name, slug FROM tenants WHERE status='active' ORDER BY name"
+        ).fetchall()
+    return [as_dict(r) for r in rows]
 
-@app.get('/api/me')
+
+# ---------- Auth & Session Management ----------
+
+@app.post("/api/auth/register", status_code=201)
+def register(body: RegisterInput, request: Request):
+    cfg = load_settings()
+    if not cfg.allow_self_registration:
+        raise HTTPException(403, "Public self-registration is disabled in this environment")
+    email = body.email.strip().lower()
+    if not _EMAIL_RE.match(email):
+        raise HTTPException(422, "Invalid email address")
+    pw_errors = validate_password_strength(body.password)
+    if pw_errors:
+        raise HTTPException(422, " ".join(pw_errors))
+    now = utc_now()
+    with connection() as c:
+        t = c.execute("SELECT id, status FROM tenants WHERE id=?", (body.tenant_id,)).fetchone()
+        if not t or t["status"] != "active":
+            raise HTTPException(404, "Active college workspace not found")
+        existing = c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
+        if existing:
+            raise HTTPException(409, "An account with this email already exists")
+        # Always force student role on self-registration — no privilege escalation.
+        # Academic standing starts unverified (NULL/0) until confirmed by the college.
+        cur = c.execute(
+            """
+            INSERT INTO users(
+                tenant_id, name, email, password_hash, role, branch, cgpa, backlogs,
+                academic_verified, academic_verified_at,
+                github_consent, share_with_recruiters, is_active, created_at, updated_at, password_changed_at
+            ) VALUES (?, ?, ?, ?, 'student', ?, NULL, NULL, 0, NULL, 0, 0, 1, ?, ?, ?)
+            """,
+            (body.tenant_id, body.name.strip(), email, pw_hash(body.password), body.branch.strip(), now, now, now),
+        )
+        uid = cur.lastrowid
+        log_event(c, body.tenant_id, uid, "auth.registered", {"role": "student", "academic_verified": False})
+    return {"id": uid, "email": email, "role": "student", "tenant_id": body.tenant_id, "academic_verified": False}
+
+
+@app.post("/api/auth/login")
+def login(body: Login, request: Request, response: Response):
+    cfg = load_settings()
+    email = body.email.strip().lower()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat(timespec="seconds")
+
+    with connection() as c:
+        r = c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+        if not r:
+            pw_check(body.password, _DUMMY_PW_HASH)
+            raise HTTPException(401, "Invalid login")
+        if r["erased_at"] is not None or not r["is_active"]:
+            pw_check(body.password, r["password_hash"])
+            raise HTTPException(401, "Invalid login")
+        if r["locked_until"] and r["locked_until"] > now:
+            raise HTTPException(
+                429,
+                "Account temporarily locked due to repeated failed attempts. Try again later.",
+                headers={"Retry-After": str(cfg.lockout_seconds)},
+            )
+        if not pw_check(body.password, r["password_hash"]):
+            attempts = int(r["failed_login_attempts"] or 0) + 1
+            locked_until = (
+                (now_dt + timedelta(seconds=cfg.lockout_seconds)).isoformat(timespec="seconds")
+                if attempts >= cfg.lockout_threshold
+                else None
+            )
+            c.execute(
+                "UPDATE users SET failed_login_attempts=?, locked_until=?, updated_at=? WHERE id=?",
+                (attempts, locked_until, now, r["id"]),
+            )
+            _audit_for_actor(c, r["role"], r["tenant_id"], r["id"], "auth.login_failed", {"locked": bool(locked_until)})
+            c.commit()
+            if locked_until:
+                raise HTTPException(
+                    429,
+                    "Account temporarily locked due to repeated failed attempts.",
+                    headers={"Retry-After": str(cfg.lockout_seconds)},
+                )
+            raise HTTPException(401, "Invalid login")
+
+        # Upgrade legacy hash transparently on successful login
+        if pw_needs_rehash(r["password_hash"]):
+            c.execute(
+                "UPDATE users SET password_hash=?, failed_login_attempts=0, locked_until=NULL, updated_at=?, password_changed_at=? WHERE id=?",
+                (pw_hash(body.password), now, now, r["id"]),
+            )
+        else:
+            c.execute(
+                "UPDATE users SET failed_login_attempts=0, locked_until=NULL, updated_at=? WHERE id=?",
+                (now, r["id"]),
+            )
+        token, csrf_token, _jti = _create_session(c, r["id"], r["tenant_id"], request)
+        _audit_for_actor(c, r["role"], r["tenant_id"], r["id"], "auth.login", {"role": r["role"]})
+
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=token,
+        max_age=cfg.session_ttl_seconds,
+        httponly=True,
+        secure=cfg.cookie_secure,
+        samesite="lax",
+        path="/",
+    )
+    return {
+        "token": token,
+        "csrf_token": csrf_token,
+        "user": {"id": r["id"], "name": r["name"], "role": r["role"], "tenant_id": r["tenant_id"]},
+    }
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response, u=Depends(principal)):
+    now = utc_now()
+    with connection() as c:
+        c.execute(
+            "UPDATE sessions SET revoked_at=? WHERE jti=? AND user_id=?",
+            (now, u["_session_jti"], u["id"]),
+        )
+        _audit_for_actor(c, u["role"], u["tenant_id"], u["id"], "auth.logout", {})
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return {"success": True}
+
+
+@app.post("/api/auth/logout-all")
+def logout_all(response: Response, u=Depends(principal)):
+    now = utc_now()
+    with connection() as c:
+        cur = c.execute(
+            "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
+            (now, u["id"]),
+        )
+        _audit_for_actor(c, u["role"], u["tenant_id"], u["id"], "auth.logout_all", {"revoked_sessions": cur.rowcount})
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return {"success": True, "revoked_sessions": cur.rowcount}
+
+
+@app.post("/api/auth/change-password")
+def change_password(body: ChangePasswordInput, u=Depends(principal)):
+    pw_errors = validate_password_strength(body.new_password)
+    if pw_errors:
+        raise HTTPException(422, " ".join(pw_errors))
+    now = utc_now()
+    with connection() as c:
+        r = c.execute("SELECT password_hash FROM users WHERE id=?", (u["id"],)).fetchone()
+        if not r or not pw_check(body.current_password, r["password_hash"]):
+            raise HTTPException(401, "Current password is incorrect")
+        c.execute(
+            "UPDATE users SET password_hash=?, password_changed_at=?, updated_at=? WHERE id=?",
+            (pw_hash(body.new_password), now, now, u["id"]),
+        )
+        # Revoke all other active sessions on credential change
+        c.execute(
+            "UPDATE sessions SET revoked_at=? WHERE user_id=? AND jti!=? AND revoked_at IS NULL",
+            (now, u["id"], u["_session_jti"]),
+        )
+        _audit_for_actor(c, u["role"], u["tenant_id"], u["id"], "auth.password_changed", {})
+    return {"success": True, "other_sessions_revoked": True}
+
+
+@app.get("/api/me")
 def me(u=Depends(principal)):
     with connection() as c:
-        t=c.execute('SELECT name FROM tenants WHERE id=?',(u['tenant_id'],)).fetchone()
-    return {**u,'tenant_name':t['name']}
+        t = c.execute("SELECT name, slug, status FROM tenants WHERE id=?", (u["tenant_id"],)).fetchone()
+    return {
+        **_public_user(u),
+        "tenant_name": t["name"] if t else "",
+        "tenant_slug": t["slug"] if t else "",
+        "csrf_token": u["_csrf_token"],
+    }
 
-@app.get('/api/students')
+
+# ---------- Student, Profile & Evidence ----------
+
+@app.get("/api/students")
 def students(u=Depends(principal)):
-    role_check(u,'officer')
+    role_check(u, "reviewer", "officer", "college_admin")
     with connection() as c:
-        out=[]
-        for row in c.execute('SELECT id,name,branch,cgpa,backlogs FROM users WHERE tenant_id=? AND role=? ORDER BY name',(u['tenant_id'],'student')):
-            s=as_dict(row); s['skills'],_=get_profile(c,s['id'],u['tenant_id']);out.append(s)
+        out = []
+        for row in c.execute(
+            "SELECT id, name, branch, cgpa, backlogs, academic_verified, academic_verified_at FROM users "
+            "WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL ORDER BY name",
+            (u["tenant_id"],),
+        ):
+            s = as_dict(row)
+            s["skills"], _ = get_profile(c, s["id"], u["tenant_id"])
+            out.append(s)
     return out
 
-@app.get('/api/students/{student_id}/profile')
-def student_profile(student_id:int,u=Depends(principal)):
-    st=student_scope(u,student_id)
-    with connection() as c:
-        skills,evidences=get_profile(c,student_id,u['tenant_id'])
-    return {'student':st,'skills':skills,'evidence':evidences}
 
-@app.get('/api/me/profile')
+def _get_student_profile_details(c, student_id: int, tenant_id: int) -> dict:
+    row = c.execute(
+        "SELECT roll_number, graduation_year, headline, bio, portfolio_url, target_roles, updated_at "
+        "FROM student_profiles WHERE user_id=? AND tenant_id=?",
+        (student_id, tenant_id),
+    ).fetchone()
+    if not row:
+        return {
+            "roll_number": "",
+            "graduation_year": None,
+            "headline": "",
+            "bio": "",
+            "portfolio_url": "",
+            "target_roles": [],
+            "updated_at": None,
+        }
+    d = as_dict(row)
+    try:
+        parsed_roles = json.loads(d["target_roles"] or "[]")
+        d["target_roles"] = parsed_roles if isinstance(parsed_roles, list) else []
+    except json.JSONDecodeError:
+        d["target_roles"] = []
+    return d
+
+
+@app.get("/api/students/{student_id}/profile")
+def student_profile(student_id: int, u=Depends(principal)):
+    st = student_scope(u, student_id)
+    with connection() as c:
+        skills, evidences = get_profile(c, student_id, u["tenant_id"])
+        details = _get_student_profile_details(c, student_id, u["tenant_id"])
+    return {"student": st, "profile_details": details, "skills": skills, "evidence": evidences}
+
+
+@app.get("/api/me/profile")
 def my_profile(u=Depends(principal)):
-    role_check(u,'student')
-    return student_profile(u['id'],u)
+    role_check(u, "student")
+    return student_profile(u["id"], u)
 
-@app.post('/api/skills/claim')
-def claim(body: ClaimInput,u=Depends(principal)):
-    role_check(u,'student')
-    name=body.skill.strip()
-    with connection() as c:
-        c.execute('INSERT OR IGNORE INTO claims(tenant_id,user_id,skill,created_at) VALUES (?,?,?,?)',(u['tenant_id'],u['id'],name,utc_now()))
-        log_event(c,u['tenant_id'],u['id'],'skill.claim',{'skill':name})
-    return {'skill':name,'status':'claimed'}
 
-@app.post('/api/evidence')
-def add_evidence(body:EvidenceInput,u=Depends(principal)):
-    role_check(u,'student')
-    if body.kind=='github' and not u['github_consent']: raise HTTPException(400,'Enable GitHub consent first')
-    if body.source_url and not body.source_url.startswith('https://'): raise HTTPException(400,'Only HTTPS evidence links are accepted')
-    with connection() as c:
-        c.execute('INSERT OR IGNORE INTO claims(tenant_id,user_id,skill,created_at) VALUES (?,?,?,?)',(u['tenant_id'],u['id'],body.skill.strip(),utc_now()))
-        cur=c.execute('INSERT INTO evidence(tenant_id,user_id,skill,kind,title,source_url,details,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
-          (u['tenant_id'],u['id'],body.skill.strip(),body.kind,body.title.strip(),body.source_url,body.details,'submitted',utc_now()))
-        log_event(c,u['tenant_id'],u['id'],'evidence.submitted',{'evidence_id':cur.lastrowid,'kind':body.kind})
-        return {'id':cur.lastrowid,'status':'submitted','message':'Evidence recorded for independent review, not verified'}
-
-@app.post('/api/evidence/{evidence_id}/review')
-def review_evidence(evidence_id:int,body:VerifyInput,u=Depends(principal)):
-    role_check(u,'officer')
-    with connection() as c:
-        r=c.execute('SELECT * FROM evidence WHERE id=? AND tenant_id=?',(evidence_id,u['tenant_id'])).fetchone()
-        if not r: raise HTTPException(404,'Evidence not found')
-        if r['status']!='submitted': raise HTTPException(409,'Evidence has already been reviewed')
-        if body.decision=='verified' and min(body.technical_understanding,body.independent_execution,body.validation)<3:
-            raise HTTPException(422,'Each practical assessment rubric dimension must score at least 3/4 to verify competence')
-        rubric={'technical_understanding':body.technical_understanding,'independent_execution':body.independent_execution,'validation':body.validation}
-        expires=(datetime.now(timezone.utc)+timedelta(days=365)).isoformat(timespec='seconds') if body.decision=='verified' else None
-        c.execute('UPDATE evidence SET status=?,verified_by=?,verified_at=?,expires_at=?,review_note=?,verification_method=?,rubric_json=? WHERE id=? AND tenant_id=?',
-            (body.decision,u['id'],utc_now(),expires,body.note,body.method,json.dumps(rubric),evidence_id,u['tenant_id']))
-        log_event(c,u['tenant_id'],u['id'],'evidence.review',{'evidence_id':evidence_id,'decision':body.decision,'method':body.method,'rubric':rubric})
-    return {'id':evidence_id,'status':body.decision,'note':'Reviewer-attested competency outcome; original authorship not automatically established'}
-
-@app.post('/api/consent')
-def consent(body:ConsentInput,u=Depends(principal)):
-    role_check(u,'student')
-    with connection() as c:
-        if body.github_consent is not None:
-            c.execute('UPDATE users SET github_consent=? WHERE id=? AND tenant_id=?',(int(body.github_consent),u['id'],u['tenant_id']))
-            if not body.github_consent:
-                # Stop collection and delete imported GitHub metadata records, not other project evidence.
-                c.execute("DELETE FROM evidence WHERE user_id=? AND tenant_id=? AND kind='github'",(u['id'],u['tenant_id']))
-        if body.share_with_recruiters is not None:
-            c.execute('UPDATE users SET share_with_recruiters=? WHERE id=? AND tenant_id=?',(int(body.share_with_recruiters),u['id'],u['tenant_id']))
-        log_event(c,u['tenant_id'],u['id'],'consent.changed',{'github':body.github_consent,'recruiter_share':body.share_with_recruiters})
-    return {'success':True,'github_consent':body.github_consent,'share_with_recruiters':body.share_with_recruiters}
-
-@app.post('/api/github/public-repo')
-def github_public_repo(body:GithubInput,u=Depends(principal)):
-    role_check(u,'student')
-    if not u['github_consent']: raise HTTPException(403,'GitHub read-only consent required')
-    match=re.fullmatch(r'https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,100})(?:/)?',body.url.strip())
-    if not match: raise HTTPException(400,'Only a public GitHub repository URL is accepted')
-    owner,repo=match.groups()
-    req=urllib.request.Request(f'https://api.github.com/repos/{owner}/{repo}',headers={'User-Agent':'SkillGraph-Prototype/0.1','Accept':'application/vnd.github+json'})
+@app.put("/api/me/profile")
+def update_my_profile(body: StudentProfileUpdateInput, u=Depends(principal)):
+    role_check(u, "student")
     try:
-        with urllib.request.urlopen(req,timeout=5) as response:
-            info=json.loads(response.read(180000))
-    except (urllib.error.URLError,TimeoutError,ValueError) as e:
-        raise HTTPException(502,'Could not verify repository metadata through GitHub. Retry later; no evidence was imported.') from e
-    if info.get('private') or not info.get('html_url','').startswith('https://github.com/'):
-        raise HTTPException(400,'Only public repositories supported in this prototype')
-    language=info.get('language') or 'Unclassified repository'
-    item=EvidenceInput(skill=language,kind='github',title=info.get('full_name',f'{owner}/{repo}'),source_url=info['html_url'],details=f"Public repository metadata only. Stars: {info.get('stargazers_count',0)}. This is NOT proof of individual authorship or proficiency.")
-    return add_evidence(item,u)
-
-@app.get('/api/jobs')
-def jobs(u=Depends(principal)):
+        clean_portfolio = validate_https_url(body.portfolio_url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    roles = list(dict.fromkeys(r.strip()[:40] for r in body.target_roles if r.strip()))[:6]
+    now = utc_now()
     with connection() as c:
-        return [get_job(c,u,r['id']) for r in c.execute('SELECT id FROM jobs WHERE tenant_id=? ORDER BY date_text',(u['tenant_id'],))]
+        c.execute(
+            """
+            INSERT INTO student_profiles(
+                user_id, tenant_id, roll_number, graduation_year, headline, bio, portfolio_url, target_roles, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                roll_number=excluded.roll_number,
+                graduation_year=excluded.graduation_year,
+                headline=excluded.headline,
+                bio=excluded.bio,
+                portfolio_url=excluded.portfolio_url,
+                target_roles=excluded.target_roles,
+                updated_at=excluded.updated_at
+            """,
+            (
+                u["id"],
+                u["tenant_id"],
+                body.roll_number.strip(),
+                body.graduation_year,
+                body.headline.strip(),
+                body.bio.strip(),
+                clean_portfolio,
+                json.dumps(roles),
+                now,
+            ),
+        )
+        log_event(c, u["tenant_id"], u["id"], "profile.updated", {"graduation_year": body.graduation_year})
+        details = _get_student_profile_details(c, u["id"], u["tenant_id"])
+    return {"success": True, "profile_details": details}
 
-@app.post('/api/jobs')
-def create_job(body:JobInput,u=Depends(principal)):
-    role_check(u,'officer')
-    try:
-        date_val=datetime.strptime(body.date_text,'%Y-%m-%d').date().isoformat()
-    except ValueError:
-        raise HTTPException(422,'Invalid drive date')
-    skills=list(dict.fromkeys(x.strip() for x in body.required_skills if x.strip()))
-    if not skills: raise HTTPException(422,'At least one required skill is needed')
+
+@app.post("/api/skills/claim")
+def claim(body: ClaimInput, u=Depends(principal)):
+    role_check(u, "student")
+    name = _normalize_skill(body.skill)
+    if len(name) < 2:
+        raise HTTPException(422, "Skill name must be at least 2 characters")
     with connection() as c:
-        cur=c.execute('INSERT INTO jobs(tenant_id,company,title,role_type,min_cgpa,max_backlogs,required_skills,date_text,rule_version) VALUES (?,?,?,?,?,?,?,?,1)',
-            (u['tenant_id'],body.company.strip(),body.title.strip(),body.role_type.strip(),body.min_cgpa,body.max_backlogs,json.dumps(skills),date_val))
-        log_event(c,u['tenant_id'],u['id'],'drive.created',{'job_id':cur.lastrowid,'required_skills':skills})
-        return {'id':cur.lastrowid,'state':'upcoming','rule_version':1}
+        canonical = _upsert_claim(c, u["tenant_id"], u["id"], name)
+        log_event(c, u["tenant_id"], u["id"], "skill.claim", {"skill": canonical})
+    return {"skill": canonical, "status": "claimed"}
 
-TASKS={
-'Python':['Build a Python API endpoint with tests','Explain and refactor a project function under review'],
-'SQL':['Solve two JOIN and aggregation exercises','Build a database-backed API and document its queries'],
-'REST APIs':['Implement and test pagination and error codes','Document a versioned API contract'],
-'C++':['Explain memory ownership in a sample firmware routine','Modify a C++ sensor parser and run unit tests'],
-'Embedded Systems':['Implement a sensor interface in a simulator','Demonstrate an error-recovery strategy'],
-'PCB Design':['Explain a power-path schematic','Validate a board netlist against interface requirements'],
-'Git':['Create a reviewed pull request demonstrating a clear change'],
-'JavaScript':['Build and test a client-side data form'],
+
+RUBRIC_CATALOG: dict[str, dict] = {
+    "practical_competency_v1": {
+        "code": "practical_competency_v1",
+        "title": "Practical Competency Assessment v1",
+        "description": "General hands-on verification across technical understanding, independent execution, and validation.",
+        "dimensions": ["technical_understanding", "independent_execution", "validation"],
+        "min_dimension_score": 3,
+        "default_validity_days": 365,
+        "min_validity_days": 30,
+        "max_validity_days": 730,
+    },
+    "code_modification_v1": {
+        "code": "code_modification_v1",
+        "title": "Live Code Modification Challenge v1",
+        "description": "Assessor observes candidate modifying, debugging, and explaining code without unreviewed copy-paste.",
+        "dimensions": ["technical_understanding", "independent_execution", "validation"],
+        "min_dimension_score": 3,
+        "default_validity_days": 365,
+        "min_validity_days": 30,
+        "max_validity_days": 730,
+    },
+    "lab_demonstration_v1": {
+        "code": "lab_demonstration_v1",
+        "title": "Supervised Lab Demonstration v1",
+        "description": "Verification performed in a supervised lab or simulator environment with reproducible test checks.",
+        "dimensions": ["technical_understanding", "independent_execution", "validation"],
+        "min_dimension_score": 3,
+        "default_validity_days": 365,
+        "min_validity_days": 30,
+        "max_validity_days": 730,
+    },
+    "mentor_viva_v1": {
+        "code": "mentor_viva_v1",
+        "title": "Mentor Technical Viva v1",
+        "description": "Structured faculty/mentor oral review questioning design trade-offs, limitations, and verification steps.",
+        "dimensions": ["technical_understanding", "independent_execution", "validation"],
+        "min_dimension_score": 3,
+        "default_validity_days": 180,
+        "min_validity_days": 30,
+        "max_validity_days": 730,
+    },
 }
 
-def eligibility(c,u,student_id,job):
-    student=c.execute('SELECT cgpa,backlogs FROM users WHERE id=? AND tenant_id=? AND role=?',(student_id,u['tenant_id'],'student')).fetchone()
-    if not student: raise HTTPException(404,'Student not found')
-    skills,_=get_profile(c,student_id,u['tenant_id'])
-    verified={x['name'].casefold() for x in skills if x['state']=='verified'}
-    missing=[s for s in job['required_skills'] if s.casefold() not in verified]
-    reasons=[]
-    if student['cgpa']<job['min_cgpa']: reasons.append(f"CGPA {student['cgpa']:.1f} below required {job['min_cgpa']:.1f}")
-    if student['backlogs']>job['max_backlogs']: reasons.append(f"{student['backlogs']} backlog(s), maximum {job['max_backlogs']}")
-    if missing: reasons.append('Missing verified skills: '+', '.join(missing))
-    return {'eligible':not reasons,'reasons':reasons,'missing_skills':missing,'rule_version':job['rule_version'],
-            'required_skills':job['required_skills'],'cgpa_rule':job['min_cgpa'],'backlog_rule':job['max_backlogs'],
-            'explanation':'Only unexpired, independently reviewed skills count toward eligibility. This check is advisory until officer review.'}
+LOCAL_SKILL_RESOURCES: dict[str, dict] = {
+    "python": {
+        "suggested_activity": "Build a small tested Python API endpoint or CLI utility and prepare to modify a function live during review.",
+        "reference_resources": [
+            "Local SkillGraph task checklist: Build a Python API endpoint with tests",
+            "Local lab guideline: Include unit tests covering edge cases and input validation",
+        ],
+    },
+    "sql": {
+        "suggested_activity": "Write and document JOIN, GROUP BY, and indexing queries against a synthetic SQLite dataset.",
+        "reference_resources": [
+            "Local SkillGraph task checklist: Solve two JOIN and aggregation exercises",
+            "Local lab guideline: Document query plans and foreign-key constraints",
+        ],
+    },
+    "rest apis": {
+        "suggested_activity": "Design and test a versioned REST contract with pagination, validation errors, and authorization checks.",
+        "reference_resources": [
+            "Local SkillGraph task checklist: Implement and test pagination and error codes",
+            "Local lab guideline: Document HTTP status semantics and request schemas",
+        ],
+    },
+    "c++": {
+        "suggested_activity": "Modify a sample C++ parser with explicit memory ownership and verify behavior with unit tests.",
+        "reference_resources": [
+            "Local SkillGraph task checklist: Explain memory ownership in a sample firmware routine",
+        ],
+    },
+    "embedded systems": {
+        "suggested_activity": "Implement a simulated sensor interface demonstrating fault handling and deterministic recovery.",
+        "reference_resources": [
+            "Local SkillGraph task checklist: Implement a sensor interface in a simulator",
+        ],
+    },
+    "pcb design": {
+        "suggested_activity": "Walk through a power-path schematic and run a netlist validation against interface requirements.",
+        "reference_resources": [
+            "Local SkillGraph task checklist: Explain a power-path schematic",
+        ],
+    },
+    "git": {
+        "suggested_activity": "Prepare a small branch demonstrating clean commits, diff review, and conflict resolution.",
+        "reference_resources": [
+            "Local SkillGraph task checklist: Create a reviewed pull request demonstrating a clear change",
+        ],
+    },
+    "javascript": {
+        "suggested_activity": "Build an accessible client-side form with client validation and zero unsafe HTML injection.",
+        "reference_resources": [
+            "Local SkillGraph task checklist: Build and test a client-side data form",
+        ],
+    },
+}
 
-@app.get('/api/jobs/{job_id}/match')
-def job_match(job_id:int,u=Depends(principal)):
-    role_check(u,'student')
-    with connection() as c:
-        j=get_job(c,u,job_id);e=eligibility(c,u,u['id'],j)
-    return {'job':j,'eligibility':e,'learning_path':[{'skill':s,'tasks':TASKS.get(s,[f'Complete a reviewed practical project demonstrating {s}'])} for s in e['missing_skills']]}
 
-@app.put('/api/jobs/{job_id}/rules')
-def update_rules(job_id:int,body:RuleInput,u=Depends(principal)):
-    role_check(u,'officer')
-    with connection() as c:
-        job=get_job(c,u,job_id)
-        c.execute('UPDATE jobs SET min_cgpa=?,max_backlogs=?,required_skills=?,rule_version=rule_version+1 WHERE id=? AND tenant_id=?',
-                  (body.min_cgpa,body.max_backlogs,json.dumps(body.required_skills),job_id,u['tenant_id']))
-        log_event(c,u['tenant_id'],u['id'],'drive.rules_updated',{'job_id':job_id,'previous_rule_version':job['rule_version']})
-    return {'success':True,'rule_version':job['rule_version']+1}
+def _local_resources_for_skill(skill: str) -> dict:
+    entry = LOCAL_SKILL_RESOURCES.get(skill.strip().casefold())
+    if entry:
+        return entry
+    return {
+        "suggested_activity": f"Complete a scoped practical artifact demonstrating {skill.strip()} with reproducible checks for reviewer evaluation.",
+        "reference_resources": [
+            f"Local SkillGraph guideline: Prepare verifiable evidence explaining design, execution, and limits for {skill.strip()}",
+        ],
+    }
 
-@app.post('/api/jobs/{job_id}/apply')
-def apply(job_id:int,u=Depends(principal)):
-    role_check(u,'student')
-    with connection() as c:
-        j=get_job(c,u,job_id);e=eligibility(c,u,u['id'],j)
-        if not e['eligible']: return {'status':'not_eligible','decision':e,'next_step':'You may submit an eligibility appeal'}
-        prior=c.execute('SELECT id,status FROM applications WHERE tenant_id=? AND user_id=? AND job_id=?',(u['tenant_id'],u['id'],job_id)).fetchone()
-        if prior: return {'status':prior['status'],'application_id':prior['id']}
-        cur=c.execute('INSERT INTO applications(tenant_id,user_id,job_id,status,rule_snapshot,applied_at) VALUES (?,?,?,?,?,?)',
-                      (u['tenant_id'],u['id'],job_id,'pending_officer_review',json.dumps(e,sort_keys=True),utc_now()))
-        log_event(c,u['tenant_id'],u['id'],'application.created',{'application_id':cur.lastrowid,'job_id':job_id,'rule_version':j['rule_version']})
-        return {'status':'pending_officer_review','application_id':cur.lastrowid}
 
-@app.post('/api/jobs/{job_id}/appeal')
-def appeal(job_id:int,body:AppealInput,u=Depends(principal)):
-    role_check(u,'student')
-    with connection() as c:
-        j=get_job(c,u,job_id)
-        decision=eligibility(c,u,u['id'],j)
-        if decision['eligible']: raise HTTPException(400,'You satisfy the current eligibility rules; submit an application instead')
-        cur=c.execute('INSERT INTO appeals(tenant_id,user_id,job_id,reason,created_at) VALUES (?,?,?,?,?)',(u['tenant_id'],u['id'],job_id,body.reason,utc_now()))
-        log_event(c,u['tenant_id'],u['id'],'eligibility.appealed',{'appeal_id':cur.lastrowid,'job_id':job_id})
-    return {'appeal_id':cur.lastrowid,'state':'open'}
+def _validate_supersedes_evidence(c, tenant_id: int, user_id: int, skill_norm: str, supersedes_id: int | None) -> None:
+    if supersedes_id is None:
+        return
+    prior = c.execute(
+        "SELECT id, user_id, skill, status, expires_at FROM evidence WHERE id=? AND tenant_id=?",
+        (supersedes_id, tenant_id),
+    ).fetchone()
+    if not prior or prior["user_id"] != user_id:
+        raise HTTPException(404, "Referenced prior evidence not found")
+    if prior["skill"].strip().casefold() != skill_norm.strip().casefold():
+        raise HTTPException(400, "Resubmitted evidence must match the competency of the prior evidence")
+    now = utc_now()
+    is_expired_verified = prior["status"] == "verified" and bool(prior["expires_at"]) and prior["expires_at"] <= now
+    if prior["status"] != "rejected" and not is_expired_verified:
+        raise HTTPException(400, "Only rejected or expired verified evidence can be superseded by a resubmission")
 
-@app.get('/api/applications')
-def applications(u=Depends(principal)):
-    role_check(u,'officer','student')
-    with connection() as c:
-        q='''SELECT a.*,j.company,j.title,us.name AS student_name FROM applications a JOIN jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id JOIN users us ON us.id=a.user_id WHERE a.tenant_id=?'''
-        params=[u['tenant_id']]
-        if u['role']=='student': q+=' AND a.user_id=?';params.append(u['id'])
-        q+=' ORDER BY a.id DESC'
-        return [{**as_dict(r),'rule_snapshot':json.loads(r['rule_snapshot'])} for r in c.execute(q,params)]
 
-@app.post('/api/applications/{application_id}/decision')
-def app_decision(application_id:int,body:DecisionInput,u=Depends(principal)):
-    role_check(u,'officer')
-    with connection() as c:
-        application=c.execute('SELECT * FROM applications WHERE id=? AND tenant_id=?',(application_id,u['tenant_id'])).fetchone()
-        if not application: raise HTTPException(404,'Application not found')
-        if application['status']!='pending_officer_review': raise HTTPException(409,'Already reviewed')
-        c.execute('UPDATE applications SET status=?,reviewed_by=?,reason=? WHERE id=? AND tenant_id=?',(body.decision,u['id'],body.note,application_id,u['tenant_id']))
-        log_event(c,u['tenant_id'],u['id'],'application.review',{'application_id':application_id,'decision':body.decision,'note':body.note})
-    return {'status':body.decision}
+def _prior_criteria_map(c, tenant_id: int, student_id: int, job_id: int) -> tuple[str | None, dict[str, str]]:
+    rows = c.execute(
+        "SELECT new_status, changed_criteria_json FROM eligibility_decisions "
+        "WHERE tenant_id=? AND user_id=? AND job_id=? ORDER BY id ASC",
+        (tenant_id, student_id, job_id),
+    ).fetchall()
+    if not rows:
+        return None, {}
+    state_map: dict[str, str] = {}
+    last_status = None
+    for row in rows:
+        last_status = row["new_status"]
+        try:
+            changes = json.loads(row["changed_criteria_json"] or "[]")
+            for ch in changes:
+                if isinstance(ch, dict) and ch.get("criterion") and ch.get("to_status") is not None:
+                    state_map[ch["criterion"]] = ch["to_status"]
+        except json.JSONDecodeError:
+            continue
+    return last_status, state_map
 
-@app.get('/api/appeals')
-def appeals(u=Depends(principal)):
-    role_check(u,'officer')
-    with connection() as c:
-        return [as_dict(r) for r in c.execute('SELECT * FROM appeals WHERE tenant_id=? ORDER BY id DESC',(u['tenant_id'],))]
 
-@app.post('/api/appeals/{appeal_id}/decision')
-def appeal_decision(appeal_id:int,body:AppealDecisionInput,u=Depends(principal)):
-    role_check(u,'officer')
-    with connection() as c:
-        appeal=c.execute('SELECT * FROM appeals WHERE id=? AND tenant_id=?',(appeal_id,u['tenant_id'])).fetchone()
-        if not appeal: raise HTTPException(404,'Appeal not found')
-        if appeal['state']!='open': raise HTTPException(409,'Appeal already reviewed')
-        c.execute('UPDATE appeals SET state=?,reviewed_by=?,review_note=? WHERE id=? AND tenant_id=?',
-                  (body.state,u['id'],body.note,appeal_id,u['tenant_id']))
-        log_event(c,u['tenant_id'],u['id'],'appeal.review',{'appeal_id':appeal_id,'decision':body.state,'note':body.note})
-    return {'status':body.state,'notice':'Appeal handling does not automatically override eligibility or approve an application'}
+def _recalculate_for_student(
+    c,
+    tenant_id: int,
+    student_id: int,
+    actor_id: int,
+    trigger_event: str,
+    trigger_ref_id: int | None = None,
+    skill_filter: str | None = None,
+    job_id_filter: int | None = None,
+    record_unchanged: bool = False,
+) -> list[dict]:
+    if job_id_filter is not None:
+        raw_jobs = c.execute(
+            "SELECT * FROM jobs WHERE id=? AND tenant_id=? ORDER BY date_text",
+            (job_id_filter, tenant_id),
+        ).fetchall()
+    else:
+        raw_jobs = c.execute(
+            "SELECT * FROM jobs WHERE tenant_id=? ORDER BY date_text",
+            (tenant_id,),
+        ).fetchall()
 
-@app.get('/api/recruiter/candidates')
-def candidates(u=Depends(principal)):
-    role_check(u,'recruiter')
-    with connection() as c:
-        out=[]
-        for r in c.execute('SELECT id,name,branch FROM users WHERE tenant_id=? AND role=? AND share_with_recruiters=1',(u['tenant_id'],'student')):
-            skills,evidence=get_profile(c,r['id'],u['tenant_id'])
-            verified=[s for s in skills if s['state']=='verified']
-            out.append({'id':r['id'],'name':r['name'],'branch':r['branch'],'verified_skills':verified,
-              'why_matched':'Only independently reviewed, unexpired skills are presented; no inferred ranking.'})
-    return out
+    now = utc_now()
+    sf = skill_filter.strip().casefold() if skill_filter else None
+    skills_prof, evidences_prof = get_profile(c, student_id, tenant_id)
+    verified_ev_by_skill: dict[str, list[dict]] = {}
+    for ev in evidences_prof:
+        if ev["status"] == "verified" and ev["expires_at"] and ev["expires_at"] > now:
+            verified_ev_by_skill.setdefault(ev["skill"].strip().casefold(), []).append({
+                "evidence_id": ev["id"],
+                "skill": ev["skill"],
+                "rubric_code": ev.get("rubric_code") or "practical_competency_v1",
+                "expires_at": ev["expires_at"],
+            })
 
-@app.get('/api/analytics')
-def analytics(u=Depends(principal)):
-    role_check(u,'officer')
-    with connection() as c:
-        all_students=[as_dict(r) for r in c.execute('SELECT id,name,branch FROM users WHERE tenant_id=? AND role=?',(u['tenant_id'],'student'))]
-        coverage={};verified_count=0
-        for st in all_students:
-            s,_=get_profile(c,st['id'],u['tenant_id'])
-            for x in s:
-                item=coverage.setdefault(x['name'],{'claimed_or_evidenced':0,'verified':0})
-                item['claimed_or_evidenced']+=1
-                if x['state']=='verified':item['verified']+=1;verified_count+=1
-        applications_count=c.execute('SELECT COUNT(*) AS n FROM applications WHERE tenant_id=?',(u['tenant_id'],)).fetchone()['n']
-        approvals=c.execute("SELECT COUNT(*) AS n FROM applications WHERE tenant_id=? AND status='approved'",(u['tenant_id'],)).fetchone()['n']
-        return {'students':len(all_students),'evidence_verified':verified_count,'applications':applications_count,'approved_applications':approvals,
-                'skill_coverage':[{'skill':k,**v} for k,v in sorted(coverage.items())],
-                'limitations':['Synthetic demo data','No job market feed','No predictive placement model','No demographic fairness inference without representative data']}
+    app_rows = c.execute(
+        "SELECT id, job_id, status FROM applications WHERE tenant_id=? AND user_id=?",
+        (tenant_id, student_id),
+    ).fetchall()
+    app_by_job = {r["job_id"]: as_dict(r) for r in app_rows}
 
-@app.get('/api/market/skill-demand')
-def college_skill_demand(u=Depends(principal)):
-    role_check(u,'officer')
-    with connection() as c:
-        jobs_list=[get_job(c,u,j['id']) for j in c.execute('SELECT id FROM jobs WHERE tenant_id=?',(u['tenant_id'],))]
-        students_list=[r['id'] for r in c.execute("SELECT id FROM users WHERE tenant_id=? AND role='student'",(u['tenant_id'],))]
-        demand={}
-        for j in jobs_list:
-            for skill in j['required_skills']:
-                k=skill.casefold();demand.setdefault(k,{'skill':skill,'drives':0,'verified_students':0})['drives']+=1
-        for sid in students_list:
-            skills,_=get_profile(c,sid,u['tenant_id'])
-            for s in skills:
-                if s['state']=='verified' and s['name'].casefold() in demand:
-                    demand[s['name'].casefold()]['verified_students']+=1
-    return {'source':'Current college drive requirements only; not live labour-market demand',
-            'students':len(students_list),'drives':len(jobs_list),'items':sorted(demand.values(),key=lambda x:(-x['drives'],x['skill']))}
+    recorded: list[dict] = []
+    for raw in raw_jobs:
+        job = as_dict(raw)
+        job["required_skills"] = _parse_json_safe(job.get("required_skills"), [])
+        job["allowed_branches"] = _parse_json_safe(job.get("allowed_branches"), [])
+        job["allowed_graduation_years"] = _parse_json_safe(job.get("allowed_graduation_years"), [])
+        job["required_skill_levels"] = _parse_json_safe(job.get("required_skill_levels"), {})
+        if sf and not any(s.strip().casefold() == sf for s in job["required_skills"]):
+            continue
 
-@app.get('/api/audit/verify')
-def audit_verify(u=Depends(principal)):
-    role_check(u,'officer')
-    with connection() as c:
-        events=c.execute('SELECT * FROM audit_events WHERE tenant_id=? ORDER BY id ASC',(u['tenant_id'],)).fetchall()
-    previous='GENESIS';failures=[]
-    for e in events:
-        data=json.loads(e['payload'])
-        payload=json.dumps({'tenant_id':e['tenant_id'],'actor_id':e['actor_id'],'action':e['action'],'data':data,'stamp':e['created_at'],'prev':previous},sort_keys=True,separators=(',',':'))
-        digest=hashlib.sha256(payload.encode()).hexdigest()
-        if e['prev_digest']!=previous or e['digest']!=digest: failures.append(e['id'])
-        previous=e['digest']
-    return {'integrity':'chain_matches' if not failures else 'chain_mismatch','events_checked':len(events),'failed_event_ids':failures,
-            'limitation':'Database administrators can rewrite all records and recalculate hashes; not externally anchored'}
+        prev_status, prev_crit_map = _prior_criteria_map(c, tenant_id, student_id, job["id"])
+        e = eligibility(c, {"tenant_id": tenant_id}, student_id, job)
 
-@app.get('/api/audit')
-def audit(u=Depends(principal)):
-    role_check(u,'officer')
-    with connection() as c:
-        return [as_dict(r) for r in c.execute('SELECT id,actor_id,action,payload,created_at,prev_digest,digest FROM audit_events WHERE tenant_id=? ORDER BY id DESC LIMIT 40',(u['tenant_id'],))]
+        changed_criteria: list[dict] = []
+        for crit in e["criteria"]:
+            cname = crit["criterion"]
+            new_st = crit["status"]
+            old_st = prev_crit_map.get(cname)
+            if prev_status is None or old_st != new_st:
+                changed_criteria.append({
+                    "criterion": cname,
+                    "from_status": old_st,
+                    "to_status": new_st,
+                    "explanation": crit["explanation"],
+                })
 
-# A 30-question aptitude practice set, with deterministic user-specific parameters.
-# The questions are scored by answer key, not AI. This is not a psychometrically validated test.
-def mock_questions(uid:int):
-    rng=random.Random(f'practice-{uid}')
-    out=[]
-    for i in range(30):
-        x=rng.randint(12,65);y=rng.randint(3,15)
-        if i%3==0:
-            right=x+y;prompt=f'What is {x} + {y}?';topic='Arithmetic'
-        elif i%3==1:
-            right=x*y;prompt=f'What is {x} × {y}?';topic='Arithmetic'
+        if not record_unchanged and prev_status is not None and prev_status == e["status"] and not changed_criteria:
+            continue
+
+        evidence_refs: list[dict] = []
+        for req_sk in job["required_skills"]:
+            evidence_refs.extend(verified_ev_by_skill.get(req_sk.strip().casefold(), []))
+
+        app_obj = app_by_job.get(job["id"])
+        if app_obj:
+            if app_obj["status"] == "pending_officer_review":
+                app_note = "Existing application remains pending_officer_review; competency updates never auto-approve applications (officer review required)."
+            elif app_obj["status"] in ("approved", "rejected"):
+                app_note = f"Existing application remains '{app_obj['status']}'; officer decision is unchanged by subsequent competency updates."
+            elif app_obj["status"] == "withdrawn":
+                app_note = "Prior application was withdrawn; student may re-apply if eligible (subject to officer review)."
+            else:
+                app_note = f"Existing application status is '{app_obj['status']}'."
+        elif e["eligible"]:
+            app_note = "No active application; student now satisfies deterministic rules and may submit an application for officer review."
         else:
-            right=x+2*y;prompt=f'Complete the sequence: {x}, {x+y}, {x+2*y}, ...';topic='Sequences'
-        choices=[right,right+y,right-y,right+2*y]
-        rng.shuffle(choices)
-        out.append({'id':f'a{i+1}','question':prompt,'choices':[str(n) for n in choices], 'correct':str(right),'topic':topic})
-    out.extend([
-      {'id':'c1','question':'Which SQL clause is used to group rows before an aggregate COUNT?','choices':['GROUP BY','ORDER BY','LIMIT','DISTINCT'],'correct':'GROUP BY','topic':'SQL'},
-      {'id':'c2','question':'Which HTTP method is conventionally used to replace a resource at a known URI?','choices':['POST','GET','PUT','TRACE'],'correct':'PUT','topic':'REST APIs'},
-    ])
+            app_note = "No active application; remaining eligibility gaps must be resolved before applying (or submit an appeal)."
+
+        cur = c.execute(
+            """
+            INSERT INTO eligibility_decisions(
+                tenant_id, user_id, job_id, trigger_event, trigger_ref_id, actor_id,
+                rule_version, previous_status, new_status, eligible,
+                changed_criteria_json, evidence_refs_json, application_status_note,
+                explanation, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                tenant_id,
+                student_id,
+                job["id"],
+                trigger_event,
+                trigger_ref_id,
+                actor_id,
+                job["rule_version"],
+                prev_status,
+                e["status"],
+                int(e["eligible"]),
+                json.dumps(changed_criteria),
+                json.dumps(evidence_refs),
+                app_note,
+                e["explanation"],
+                now,
+            ),
+        )
+        log_event(
+            c,
+            tenant_id,
+            actor_id,
+            "eligibility.recalculated",
+            {
+                "decision_id": cur.lastrowid,
+                "student_id": student_id,
+                "job_id": job["id"],
+                "trigger_event": trigger_event,
+                "previous_status": prev_status,
+                "new_status": e["status"],
+                "eligible": e["eligible"],
+                "changed_criteria_count": len(changed_criteria),
+            },
+        )
+        recorded.append({
+            "decision_id": cur.lastrowid,
+            "job_id": job["id"],
+            "company": job["company"],
+            "job_title": job["title"],
+            "rule_version": job["rule_version"],
+            "trigger_event": trigger_event,
+            "previous_status": prev_status,
+            "new_status": e["status"],
+            "eligible": e["eligible"],
+            "changed_criteria": changed_criteria,
+            "evidence_refs": evidence_refs,
+            "application_status_note": app_note,
+            "created_at": now,
+        })
+    return recorded
+
+
+def _decode_decision_row(row) -> dict:
+    d = as_dict(row)
+    d["eligible"] = bool(d["eligible"])
+    try:
+        d["changed_criteria"] = json.loads(d.pop("changed_criteria_json") or "[]")
+    except json.JSONDecodeError:
+        d["changed_criteria"] = []
+    try:
+        d["evidence_refs"] = json.loads(d.pop("evidence_refs_json") or "[]")
+    except json.JSONDecodeError:
+        d["evidence_refs"] = []
+    return d
+
+
+@app.post("/api/evidence")
+def add_evidence(body: EvidenceInput, u=Depends(principal)):
+    role_check(u, "student")
+    if body.kind == "github" and not u["github_consent"]:
+        raise HTTPException(400, "Enable GitHub consent first")
+    try:
+        clean_url = validate_https_url(body.source_url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    skill_name = _normalize_skill(body.skill)
+    title = body.title.strip()
+    if len(skill_name) < 2 or len(title) < 4:
+        raise HTTPException(422, "Skill and title must meet minimum lengths")
+    with connection() as c:
+        _validate_supersedes_evidence(c, u["tenant_id"], u["id"], skill_name, body.supersedes_evidence_id)
+        canonical = _upsert_claim(c, u["tenant_id"], u["id"], skill_name)
+        cur = c.execute(
+            "INSERT INTO evidence(tenant_id, user_id, skill, kind, title, source_url, details, status, supersedes_evidence_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?)",
+            (u["tenant_id"], u["id"], canonical, body.kind, title, clean_url, body.details.strip(), body.supersedes_evidence_id, utc_now()),
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "evidence.submitted",
+            {"evidence_id": cur.lastrowid, "kind": body.kind, "supersedes_evidence_id": body.supersedes_evidence_id},
+        )
+        return {
+            "id": cur.lastrowid,
+            "status": "submitted",
+            "supersedes_evidence_id": body.supersedes_evidence_id,
+            "message": "Evidence recorded for independent review, not verified",
+        }
+
+
+@app.delete("/api/evidence/{evidence_id}")
+def withdraw_evidence(evidence_id: int, u=Depends(principal)):
+    role_check(u, "student")
+    files_to_remove: list[Path] = []
+    with connection() as c:
+        ev = c.execute(
+            "SELECT id, user_id, status FROM evidence WHERE id=? AND tenant_id=?",
+            (evidence_id, u["tenant_id"]),
+        ).fetchone()
+        if not ev or ev["user_id"] != u["id"]:
+            raise HTTPException(404, "Evidence not found")
+        if ev["status"] != "submitted":
+            raise HTTPException(409, "Only unreviewed submitted evidence can be withdrawn")
+        att_rows = c.execute(
+            "SELECT storage_relpath FROM evidence_attachments WHERE evidence_id=? AND tenant_id=?",
+            (evidence_id, u["tenant_id"]),
+        ).fetchall()
+        for att in att_rows:
+            files_to_remove.append(_safe_tenant_upload_path(u["tenant_id"], Path(att["storage_relpath"]).name))
+        linked_actions = [
+            r["action_id"]
+            for r in c.execute(
+                "SELECT action_id FROM learning_action_evidence WHERE evidence_id=? AND tenant_id=?",
+                (evidence_id, u["tenant_id"]),
+            ).fetchall()
+        ]
+        c.execute("DELETE FROM learning_action_evidence WHERE evidence_id=? AND tenant_id=?", (evidence_id, u["tenant_id"]))
+        for aid in linked_actions:
+            rem = c.execute(
+                "SELECT COUNT(*) AS n FROM learning_action_evidence WHERE action_id=? AND tenant_id=?",
+                (aid, u["tenant_id"]),
+            ).fetchone()["n"]
+            if rem == 0:
+                c.execute(
+                    "UPDATE learning_actions SET status='in_progress', updated_at=? "
+                    "WHERE id=? AND tenant_id=? AND user_id=? AND status='evidence_submitted'",
+                    (utc_now(), aid, u["tenant_id"], u["id"]),
+                )
+        c.execute("DELETE FROM evidence_attachments WHERE evidence_id=? AND tenant_id=?", (evidence_id, u["tenant_id"]))
+        c.execute("UPDATE learning_progress SET evidence_id=NULL WHERE evidence_id=? AND tenant_id=?", (evidence_id, u["tenant_id"]))
+        c.execute("UPDATE evidence SET supersedes_evidence_id=NULL WHERE supersedes_evidence_id=? AND tenant_id=?", (evidence_id, u["tenant_id"]))
+        c.execute("DELETE FROM evidence WHERE id=? AND tenant_id=? AND user_id=?", (evidence_id, u["tenant_id"], u["id"]))
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "evidence.withdrawn",
+            {"evidence_id": evidence_id, "attachments_removed": len(files_to_remove), "unlinked_actions": len(linked_actions)},
+        )
+    for fp in files_to_remove:
+        try:
+            fp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"deleted": True, "id": evidence_id, "attachments_removed": len(files_to_remove)}
+
+
+@app.get("/api/reviews/rubrics")
+def list_review_rubrics(u=Depends(principal)):
+    role_check(u, "student", "reviewer", "officer", "college_admin")
+    return {"rubrics": list(RUBRIC_CATALOG.values())}
+
+
+@app.get("/api/reviews/evidence")
+def evidence_review_queue(
+    status: Literal["submitted", "verified", "rejected", "all"] = "submitted",
+    skill: str = "",
+    kind: str = "",
+    limit: int = 50,
+    u=Depends(principal),
+):
+    role_check(u, "reviewer", "officer", "college_admin")
+    clamped_limit = max(1, min(limit, 200))
+    where = ["e.tenant_id=?", "st.is_active=1", "st.erased_at IS NULL"]
+    params: list = [u["tenant_id"]]
+    if status != "all":
+        where.append("e.status=?")
+        params.append(status)
+    if skill.strip():
+        where.append("LOWER(e.skill) LIKE ?")
+        params.append(f"%{skill.strip().lower()}%")
+    if kind.strip():
+        where.append("e.kind=?")
+        params.append(kind.strip().lower())
+    params.append(clamped_limit)
+
+    with connection() as c:
+        rows = [
+            as_dict(r)
+            for r in c.execute(
+                f"""
+                SELECT e.*, st.id AS student_id, st.name AS student_name, st.branch AS student_branch,
+                       rev.name AS verifier_name,
+                       (SELECT COUNT(*) FROM learning_action_evidence lae WHERE lae.evidence_id = e.id AND lae.tenant_id = e.tenant_id) AS linked_action_count
+                FROM evidence e
+                JOIN users st ON st.id = e.user_id AND st.tenant_id = e.tenant_id
+                LEFT JOIN users rev ON rev.id = e.verified_by AND rev.tenant_id = e.tenant_id
+                WHERE {' AND '.join(where)}
+                ORDER BY e.id DESC
+                LIMIT ?
+                """,
+                params,
+            )
+        ]
+        ev_ids = [r["id"] for r in rows]
+        att_by_ev: dict[int, list[dict]] = {}
+        if ev_ids:
+            placeholders = ",".join("?" for _ in ev_ids)
+            for att in c.execute(
+                f"SELECT id, evidence_id, original_filename, mime_type, size_bytes, sha256, created_at "
+                f"FROM evidence_attachments WHERE tenant_id=? AND evidence_id IN ({placeholders}) ORDER BY id ASC",
+                [u["tenant_id"], *ev_ids],
+            ):
+                ad = as_dict(att)
+                att_by_ev.setdefault(ad["evidence_id"], []).append(ad)
+        for r in rows:
+            r["attachments"] = att_by_ev.get(r["id"], [])
+    return rows
+
+
+def _store_attachment_bytes(evidence_id: int, filename: str, content_type: str, data: bytes, u: dict) -> dict:
+    cfg = load_settings()
+    try:
+        meta = validate_upload(filename, content_type, data, cfg.max_upload_bytes)
+    except OverflowError as exc:
+        raise HTTPException(413, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+    with connection() as c:
+        ev = c.execute(
+            "SELECT id, user_id, status FROM evidence WHERE id=? AND tenant_id=?",
+            (evidence_id, u["tenant_id"]),
+        ).fetchone()
+        if not ev or ev["user_id"] != u["id"]:
+            raise HTTPException(404, "Evidence not found")
+        if ev["status"] != "submitted":
+            raise HTTPException(409, "Cannot attach files after evidence review has completed")
+
+        stored_name = f"{uuid.uuid4().hex}{meta['safe_ext']}"
+        dest = _safe_tenant_upload_path(u["tenant_id"], stored_name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        rel_path = f"{u['tenant_id']}/{stored_name}"
+
+        try:
+            cur = c.execute(
+                """
+                INSERT INTO evidence_attachments(
+                    tenant_id, evidence_id, uploaded_by, original_filename, storage_relpath,
+                    mime_type, size_bytes, sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    u["tenant_id"],
+                    evidence_id,
+                    u["id"],
+                    meta["display_name"],
+                    rel_path,
+                    meta["mime_type"],
+                    meta["size_bytes"],
+                    meta["sha256"],
+                    utc_now(),
+                ),
+            )
+            log_event(
+                c,
+                u["tenant_id"],
+                u["id"],
+                "evidence.attachment_uploaded",
+                {"evidence_id": evidence_id, "attachment_id": cur.lastrowid, "sha256": meta["sha256"], "size_bytes": meta["size_bytes"]},
+            )
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+
+    return {
+        "id": cur.lastrowid,
+        "evidence_id": evidence_id,
+        "original_filename": meta["display_name"],
+        "mime_type": meta["mime_type"],
+        "size_bytes": meta["size_bytes"],
+        "sha256": meta["sha256"],
+    }
+
+
+@app.post("/api/evidence/{evidence_id}/attachments", status_code=201)
+async def upload_attachment(
+    evidence_id: int,
+    request: Request,
+    u=Depends(principal),
+):
+    role_check(u, "student")
+    cfg = load_settings()
+    ctype = (request.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    if ctype == "application/json":
+        max_json_bytes = ((cfg.max_upload_bytes * 4) // 3) + 4096
+        raw_bytes = await _read_bounded_body(request, max_json_bytes)
+        try:
+            raw_json = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise HTTPException(400, "Malformed JSON attachment payload")
+        body = AttachmentJsonInput.model_validate(raw_json)
+        try:
+            data = base64.b64decode(body.content_base64, validate=True)
+        except Exception:
+            raise HTTPException(400, "Invalid base64 attachment payload")
+        return _store_attachment_bytes(evidence_id, body.filename, body.content_type, data, u)
+    # Raw binary upload fallback (no multipart parser dependency required)
+    filename = request.headers.get("X-Filename") or ""
+    if not filename:
+        raise HTTPException(400, "Missing X-Filename header")
+    data = await _read_bounded_body(request, cfg.max_upload_bytes)
+    return _store_attachment_bytes(evidence_id, filename, ctype, data, u)
+
+
+@app.get("/api/evidence/{evidence_id}/attachments")
+def list_attachments(evidence_id: int, u=Depends(principal)):
+    role_check(u, "student", "reviewer", "officer", "college_admin")
+    with connection() as c:
+        ev = c.execute(
+            "SELECT id, user_id FROM evidence WHERE id=? AND tenant_id=?",
+            (evidence_id, u["tenant_id"]),
+        ).fetchone()
+        if not ev or (u["role"] == "student" and ev["user_id"] != u["id"]):
+            raise HTTPException(404, "Evidence not found")
+        rows = c.execute(
+            "SELECT id, evidence_id, original_filename, mime_type, size_bytes, sha256, created_at "
+            "FROM evidence_attachments WHERE evidence_id=? AND tenant_id=? ORDER BY id ASC",
+            (evidence_id, u["tenant_id"]),
+        ).fetchall()
+    return [as_dict(r) for r in rows]
+
+
+@app.get("/api/evidence/{evidence_id}/attachments/{att_id}")
+def download_attachment(evidence_id: int, att_id: int, u=Depends(principal)):
+    role_check(u, "student", "reviewer", "officer", "college_admin")
+    with connection() as c:
+        ev = c.execute(
+            "SELECT id, user_id FROM evidence WHERE id=? AND tenant_id=?",
+            (evidence_id, u["tenant_id"]),
+        ).fetchone()
+        if not ev or (u["role"] == "student" and ev["user_id"] != u["id"]):
+            raise HTTPException(404, "Attachment not found")
+        att = c.execute(
+            "SELECT * FROM evidence_attachments WHERE id=? AND evidence_id=? AND tenant_id=?",
+            (att_id, evidence_id, u["tenant_id"]),
+        ).fetchone()
+    if not att:
+        raise HTTPException(404, "Attachment not found")
+    stored_name = Path(att["storage_relpath"]).name
+    path = _safe_tenant_upload_path(u["tenant_id"], stored_name)
+    if not path.is_file():
+        raise HTTPException(404, "Attachment file unavailable")
+    safe_name = att["original_filename"].replace('"', "").replace("\r", "").replace("\n", "")
+    return Response(
+        content=path.read_bytes(),
+        media_type=att["mime_type"],
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/evidence/{evidence_id}/review")
+def review_evidence(evidence_id: int, body: VerifyInput, u=Depends(principal)):
+    role_check(u, "reviewer", "officer", "college_admin")
+    with connection() as c:
+        r = c.execute(
+            "SELECT * FROM evidence WHERE id=? AND tenant_id=?",
+            (evidence_id, u["tenant_id"]),
+        ).fetchone()
+        if not r:
+            raise HTTPException(404, "Evidence not found")
+        if r["user_id"] == u["id"]:
+            raise HTTPException(403, "Self-verification is prohibited")
+        if r["status"] != "submitted":
+            raise HTTPException(409, "Evidence has already been reviewed")
+        if body.decision == "verified" and min(
+            body.technical_understanding, body.independent_execution, body.validation
+        ) < 3:
+            raise HTTPException(
+                422,
+                "Each practical assessment rubric dimension must score at least 3/4 to verify competence",
+            )
+        rubric = {
+            "technical_understanding": body.technical_understanding,
+            "independent_execution": body.independent_execution,
+            "validation": body.validation,
+        }
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat(timespec="seconds")
+        note_clean = body.note.strip()
+        note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
+        reverify_note = body.reverification_note.strip()
+        validity_days = body.validity_days if body.decision == "verified" else None
+        expires = (
+            (now_dt + timedelta(days=body.validity_days)).isoformat(timespec="seconds")
+            if body.decision == "verified"
+            else None
+        )
+        c.execute(
+            "UPDATE evidence SET status=?, verified_by=?, verified_at=?, expires_at=?, review_note=?, "
+            "verification_method=?, rubric_json=?, rubric_code=?, validity_days=?, reverification_note=? "
+            "WHERE id=? AND tenant_id=?",
+            (
+                body.decision,
+                u["id"],
+                now,
+                expires,
+                note_clean,
+                body.method,
+                json.dumps(rubric),
+                body.rubric_code,
+                validity_days,
+                reverify_note,
+                evidence_id,
+                u["tenant_id"],
+            ),
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "evidence.review",
+            {
+                "evidence_id": evidence_id,
+                "decision": body.decision,
+                "method": body.method,
+                "rubric_code": body.rubric_code,
+                "rubric": rubric,
+                "validity_days": validity_days,
+                "note_sha256": note_sha256,
+                "note_len": len(note_clean),
+            },
+        )
+        eligibility_updates = _recalculate_for_student(
+            c,
+            u["tenant_id"],
+            r["user_id"],
+            u["id"],
+            trigger_event="evidence_verified" if body.decision == "verified" else "evidence_rejected",
+            trigger_ref_id=evidence_id,
+            skill_filter=r["skill"],
+            record_unchanged=True,
+        )
+    return {
+        "id": evidence_id,
+        "status": body.decision,
+        "rubric_code": body.rubric_code,
+        "validity_days": validity_days,
+        "expires_at": expires,
+        "eligibility_updates": eligibility_updates,
+        "note": "Reviewer-attested competency outcome; original authorship not automatically established",
+    }
+
+
+# ---------- Consent, Data Export & Account Erasure ----------
+
+@app.post("/api/consent")
+def consent(body: ConsentInput, u=Depends(principal)):
+    role_check(u, "student")
+    now = utc_now()
+    with connection() as c:
+        if body.github_consent is not None:
+            c.execute(
+                "UPDATE users SET github_consent=?, updated_at=? WHERE id=? AND tenant_id=?",
+                (int(body.github_consent), now, u["id"], u["tenant_id"]),
+            )
+            c.execute(
+                "INSERT INTO consent_history(tenant_id, user_id, consent_type, granted, recorded_at) VALUES (?, ?, 'github_import', ?, ?)",
+                (u["tenant_id"], u["id"], int(body.github_consent), now),
+            )
+            if not body.github_consent:
+                c.execute(
+                    "DELETE FROM evidence WHERE user_id=? AND tenant_id=? AND kind='github'",
+                    (u["id"], u["tenant_id"]),
+                )
+        if body.share_with_recruiters is not None:
+            c.execute(
+                "UPDATE users SET share_with_recruiters=?, updated_at=? WHERE id=? AND tenant_id=?",
+                (int(body.share_with_recruiters), now, u["id"], u["tenant_id"]),
+            )
+            c.execute(
+                "INSERT INTO consent_history(tenant_id, user_id, consent_type, granted, recorded_at) VALUES (?, ?, 'recruiter_share', ?, ?)",
+                (u["tenant_id"], u["id"], int(body.share_with_recruiters), now),
+            )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "consent.changed",
+            {"github": body.github_consent, "recruiter_share": body.share_with_recruiters},
+        )
+    return {
+        "success": True,
+        "github_consent": body.github_consent,
+        "share_with_recruiters": body.share_with_recruiters,
+    }
+
+
+@app.get("/api/me/data-export")
+def data_export(u=Depends(principal)):
+    role_check(u, "student")
+    with connection() as c:
+        skills, evidences = get_profile(c, u["id"], u["tenant_id"])
+        apps = [
+            {**as_dict(r), "rule_snapshot": json.loads(r["rule_snapshot"])}
+            for r in c.execute(
+                "SELECT id, job_id, status, reason, rule_snapshot, applied_at FROM applications WHERE user_id=? AND tenant_id=?",
+                (u["id"], u["tenant_id"]),
+            )
+        ]
+        appeals_rows = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT id, job_id, reason, state, created_at, review_note FROM appeals WHERE user_id=? AND tenant_id=?",
+                (u["id"], u["tenant_id"]),
+            )
+        ]
+        progress_rows = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT skill, task_title, status, evidence_id, notes, updated_at FROM learning_progress WHERE user_id=? AND tenant_id=?",
+                (u["id"], u["tenant_id"]),
+            )
+        ]
+        action_rows = [
+            {**as_dict(r), "reference_resources": json.loads(r["reference_resources"] or "[]")}
+            for r in c.execute(
+                "SELECT id, job_id, skill, objective, description, suggested_activity, reference_resources, target_date, status, completion_notes, created_at, updated_at "
+                "FROM learning_actions WHERE user_id=? AND tenant_id=? ORDER BY id ASC",
+                (u["id"], u["tenant_id"]),
+            )
+        ]
+        decision_rows = [
+            _decode_decision_row(r)
+            for r in c.execute(
+                "SELECT id, job_id, trigger_event, trigger_ref_id, actor_id, rule_version, previous_status, new_status, eligible, "
+                "changed_criteria_json, evidence_refs_json, application_status_note, explanation, created_at "
+                "FROM eligibility_decisions WHERE user_id=? AND tenant_id=? ORDER BY id ASC",
+                (u["id"], u["tenant_id"]),
+            )
+        ]
+        stage_transition_rows = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT t.id, t.application_id, t.from_stage, t.to_stage, t.actor_role, t.student_visible_note, t.created_at "
+                "FROM application_stage_transitions t "
+                "JOIN applications a ON a.id=t.application_id AND a.tenant_id=t.tenant_id "
+                "WHERE t.tenant_id=? AND a.user_id=? ORDER BY t.id ASC",
+                (u["tenant_id"], u["id"]),
+            )
+        ]
+        schedule_rows = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT id, application_id, job_id, stage_type, scheduled_at, location_or_link, notification_status, completion_status, cancellation_reason, reschedule_count, notes, created_at, updated_at "
+                "FROM placement_schedules WHERE tenant_id=? AND user_id=? ORDER BY scheduled_at ASC",
+                (u["tenant_id"], u["id"]),
+            )
+        ]
+        offer_rows = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT id, application_id, job_id, opportunity_kind, offer_status, issue_date, response_deadline, compensation_summary, student_responded_at, student_response_note, officer_verified_at, outcome_status, correction_reason, created_at, updated_at "
+                "FROM placement_offers WHERE tenant_id=? AND user_id=? ORDER BY id ASC",
+                (u["tenant_id"], u["id"]),
+            )
+        ]
+        mocks_rows = [
+            {**as_dict(r), "weak_topics": json.loads(r["weak_topics"])}
+            for r in c.execute(
+                "SELECT id, role, aptitude_score, coding_score, interview_status, weak_topics, created_at FROM mocks WHERE user_id=? AND tenant_id=?",
+                (u["id"], u["tenant_id"]),
+            )
+        ]
+        consent_rows = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT consent_type, granted, recorded_at FROM consent_history WHERE user_id=? AND tenant_id=? ORDER BY id ASC",
+                (u["id"], u["tenant_id"]),
+            )
+        ]
+        details = _get_student_profile_details(c, u["id"], u["tenant_id"])
+        log_event(c, u["tenant_id"], u["id"], "privacy.data_export", {})
+    return {
+        "exported_at": utc_now(),
+        "account": _public_user(u),
+        "profile_details": details,
+        "skills": skills,
+        "evidence": evidences,
+        "applications": apps,
+        "stage_transitions": stage_transition_rows,
+        "schedules": schedule_rows,
+        "offers": offer_rows,
+        "appeals": appeals_rows,
+        "learning_progress": progress_rows,
+        "learning_actions": action_rows,
+        "eligibility_decisions": decision_rows,
+        "mocks": mocks_rows,
+        "consent_history": consent_rows,
+    }
+
+
+@app.post("/api/me/erasure")
+def erase_my_account(body: ErasureInput, response: Response, u=Depends(principal)):
+    role_check(u, "student")
+    now = utc_now()
+    files_to_remove: list[Path] = []
+    with connection() as c:
+        row = c.execute("SELECT password_hash FROM users WHERE id=?", (u["id"],)).fetchone()
+        if not row or not pw_check(body.password, row["password_hash"]):
+            raise HTTPException(401, "Password confirmation failed")
+
+        att_rows = c.execute(
+            "SELECT storage_relpath FROM evidence_attachments WHERE tenant_id=? AND evidence_id IN "
+            "(SELECT id FROM evidence WHERE user_id=? AND tenant_id=?)",
+            (u["tenant_id"], u["id"], u["tenant_id"]),
+        ).fetchall()
+        for att in att_rows:
+            files_to_remove.append(_safe_tenant_upload_path(u["tenant_id"], Path(att["storage_relpath"]).name))
+
+        c.execute(
+            "DELETE FROM evidence_attachments WHERE tenant_id=? AND evidence_id IN "
+            "(SELECT id FROM evidence WHERE user_id=? AND tenant_id=?)",
+            (u["tenant_id"], u["id"], u["tenant_id"]),
+        )
+        c.execute(
+            "DELETE FROM learning_action_evidence WHERE tenant_id=? AND action_id IN "
+            "(SELECT id FROM learning_actions WHERE user_id=? AND tenant_id=?)",
+            (u["tenant_id"], u["id"], u["tenant_id"]),
+        )
+        c.execute("DELETE FROM learning_actions WHERE user_id=? AND tenant_id=?", (u["id"], u["tenant_id"]))
+        c.execute("DELETE FROM learning_progress WHERE user_id=? AND tenant_id=?", (u["id"], u["tenant_id"]))
+        c.execute("DELETE FROM student_profiles WHERE user_id=? AND tenant_id=?", (u["id"], u["tenant_id"]))
+        c.execute("DELETE FROM claims WHERE user_id=? AND tenant_id=?", (u["id"], u["tenant_id"]))
+        c.execute(
+            "DELETE FROM evidence WHERE user_id=? AND tenant_id=? AND kind='github'",
+            (u["id"], u["tenant_id"]),
+        )
+        c.execute(
+            "UPDATE evidence SET source_url='', details='[erased per user request]', title='[erased]', "
+            "review_note='[erased per user request]' WHERE user_id=? AND tenant_id=?",
+            (u["id"], u["tenant_id"]),
+        )
+        c.execute(
+            "UPDATE applications SET reason='[erased per user request]', internal_notes='[erased per user request]' WHERE user_id=? AND tenant_id=?",
+            (u["id"], u["tenant_id"]),
+        )
+        c.execute(
+            "UPDATE placement_schedules SET notes='[erased per user request]', location_or_link='[erased]' WHERE user_id=? AND tenant_id=?",
+            (u["id"], u["tenant_id"]),
+        )
+        c.execute(
+            "UPDATE placement_offers SET student_response_note='[erased per user request]', compensation_summary='[erased]' WHERE user_id=? AND tenant_id=?",
+            (u["id"], u["tenant_id"]),
+        )
+        c.execute(
+            "UPDATE appeals SET reason='[erased per user request]', review_note='[erased per user request]' "
+            "WHERE user_id=? AND tenant_id=?",
+            (u["id"], u["tenant_id"]),
+        )
+        c.execute(
+            "UPDATE mock_reviews SET feedback='[erased per user request]' "
+            "WHERE tenant_id=? AND mock_id IN (SELECT id FROM mocks WHERE user_id=? AND tenant_id=?)",
+            (u["tenant_id"], u["id"], u["tenant_id"]),
+        )
+        erased_email = f"erased-{u['id']}-{secrets.token_hex(6)}@erased.invalid"
+        c.execute(
+            """
+            UPDATE users
+            SET name=?, email=?, password_hash=?, branch=NULL, cgpa=NULL, backlogs=NULL,
+                academic_verified=0, academic_verified_by=NULL, academic_verified_at=NULL,
+                github_consent=0, share_with_recruiters=0, is_active=0, erased_at=?, updated_at=?
+            WHERE id=? AND tenant_id=?
+            """,
+            (f"Erased Student #{u['id']}", erased_email, pw_hash(secrets.token_urlsafe(32)), now, now, u["id"], u["tenant_id"]),
+        )
+        c.execute("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now, u["id"]))
+        log_event(c, u["tenant_id"], u["id"], "privacy.account_erased", {"files_removed": len(files_to_remove)})
+
+    for fp in files_to_remove:
+        try:
+            fp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return {"erased": True, "files_removed": len(files_to_remove), "erased_at": now}
+
+
+@app.post("/api/github/public-repo")
+def github_public_repo(body: GithubInput, u=Depends(principal)):
+    role_check(u, "student")
+    if not u["github_consent"]:
+        raise HTTPException(403, "GitHub read-only consent required")
+    match = re.fullmatch(
+        r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,100})(?:/)?",
+        body.url.strip(),
+    )
+    if not match:
+        raise HTTPException(400, "Only a public GitHub repository URL is accepted")
+    owner, repo = match.groups()
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{owner}/{repo}",
+        headers={"User-Agent": "SkillGraph/0.2", "Accept": "application/vnd.github+json"},
+    )
+    try:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(req, timeout=5) as response:
+            info = json.loads(response.read(180000))
+    except (urllib.error.URLError, TimeoutError, ValueError) as e:
+        raise HTTPException(
+            502,
+            "Could not verify repository metadata through GitHub. Retry later; no evidence was imported.",
+        ) from e
+    if info.get("private") or not info.get("html_url", "").startswith("https://github.com/"):
+        raise HTTPException(400, "Only public repositories supported")
+    language = info.get("language") or "Unclassified repository"
+    item = EvidenceInput(
+        skill=language,
+        kind="github",
+        title=info.get("full_name", f"{owner}/{repo}"),
+        source_url=info["html_url"],
+        details=(
+            f"Public repository metadata only. Stars: {info.get('stargazers_count', 0)}. "
+            "This is NOT proof of individual authorship or proficiency."
+        ),
+    )
+    return add_evidence(item, u)
+
+
+# ---------- Jobs, Eligibility, Learning Progress & Placement ----------
+
+@app.get("/api/jobs")
+def jobs(
+    opportunity_kind: str = "",
+    state: str = "",
+    skill: str = "",
+    u=Depends(principal),
+):
+    role_check(u, "student", "reviewer", "officer", "college_admin", "recruiter")
+    with connection() as c:
+        out = [
+            get_job(c, u, r["id"])
+            for r in c.execute("SELECT id FROM jobs WHERE tenant_id=? ORDER BY date_text", (u["tenant_id"],))
+        ]
+    ok_f = opportunity_kind.strip().lower()
+    st_f = state.strip().lower()
+    sk_f = skill.strip().casefold()
+    if ok_f:
+        out = [j for j in out if (j.get("opportunity_kind") or "full_time").lower() == ok_f]
+    if st_f:
+        out = [j for j in out if (j.get("state") or "upcoming").lower() == st_f]
+    if sk_f:
+        out = [j for j in out if any(sk_f in s.casefold() for s in j["required_skills"])]
     return out
 
-@app.get('/api/mock/questions')
+
+def _validate_drive_dates_and_restrictions(
+    date_text: str,
+    open_date: str | None,
+    close_date: str | None,
+    branches: list[str],
+    grad_years: list[int],
+    skills: list[str],
+    skill_levels: dict[str, str],
+) -> tuple[str, str | None, str | None, list[str], list[int], dict[str, str]]:
+    try:
+        drive_d = datetime.strptime(date_text, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(422, "Invalid drive date")
+    open_d = None
+    close_d = None
+    if open_date:
+        try:
+            open_d = datetime.strptime(open_date, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(422, "Invalid application_open_date")
+    if close_date:
+        try:
+            close_d = datetime.strptime(close_date, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(422, "Invalid application_close_date")
+    if open_d and close_d and open_d > close_d:
+        raise HTTPException(422, "application_open_date must be on or before application_close_date")
+    if close_d and close_d > drive_d:
+        raise HTTPException(422, "application_close_date must be on or before drive date")
+    if open_d and open_d > drive_d:
+        raise HTTPException(422, "application_open_date must be on or before drive date")
+
+    clean_branches = list(dict.fromkeys(b.strip()[:100] for b in branches if b and b.strip()))
+    clean_years = sorted({int(y) for y in grad_years})
+    for y in clean_years:
+        if y < 2020 or y > 2040:
+            raise HTTPException(422, "Graduation year restrictions must be between 2020 and 2040")
+    skill_keys = {s.casefold(): s for s in skills}
+    clean_levels = {}
+    for k, v in (skill_levels or {}).items():
+        canon = skill_keys.get(k.strip().casefold(), k.strip())
+        clean_levels[canon] = v
+    return (
+        drive_d.isoformat(),
+        open_d.isoformat() if open_d else None,
+        close_d.isoformat() if close_d else None,
+        clean_branches,
+        clean_years,
+        clean_levels,
+    )
+
+
+def _validate_iso_datetime(val: str) -> str:
+    s = (val or "").strip()
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(422, "Invalid scheduled_at ISO-8601 datetime")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _validate_location_or_link(val: str) -> str:
+    s = (val or "").strip()
+    if len(s) < 2:
+        raise HTTPException(422, "location_or_link must be at least 2 characters")
+    if s.lower().startswith("http://") or s.lower().startswith("https://"):
+        try:
+            return validate_https_url(s)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    return s
+
+
+_PIPELINE_STAGES: tuple[str, ...] = (
+    "application_submitted",
+    "officer_screening",
+    "shortlisted",
+    "assessment",
+    "interview",
+    "final_selection",
+    "offer_issued",
+    "offer_accepted",
+    "offer_declined",
+    "rejected",
+    "withdrawn",
+)
+
+_PIPELINE_TRANSITIONS: dict[str, set[str]] = {
+    "application_submitted": {"officer_screening", "shortlisted", "rejected", "withdrawn"},
+    "officer_screening": {"shortlisted", "assessment", "rejected", "withdrawn"},
+    "shortlisted": {"assessment", "interview", "final_selection", "rejected", "withdrawn"},
+    "assessment": {"interview", "final_selection", "rejected", "withdrawn"},
+    "interview": {"final_selection", "rejected", "withdrawn"},
+    "final_selection": {"offer_issued", "rejected", "withdrawn"},
+    "offer_issued": {"offer_accepted", "offer_declined", "rejected", "withdrawn"},
+    "offer_accepted": set(),
+    "offer_declined": set(),
+    "rejected": set(),
+    "withdrawn": set(),
+}
+
+
+def _record_stage_transition(
+    c,
+    tenant_id: int,
+    application_id: int,
+    from_stage: str | None,
+    to_stage: str,
+    actor_id: int,
+    actor_role: str,
+    student_visible_note: str = "",
+    internal_note: str = "",
+    created_at: str | None = None,
+) -> None:
+    c.execute(
+        """
+        INSERT INTO application_stage_transitions(
+            tenant_id, application_id, from_stage, to_stage, actor_id, actor_role,
+            student_visible_note, internal_note, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            tenant_id,
+            application_id,
+            from_stage,
+            to_stage,
+            actor_id,
+            actor_role,
+            student_visible_note.strip(),
+            internal_note.strip(),
+            created_at or utc_now(),
+        ),
+    )
+
+
+def _strip_private_app_fields(d: dict, role: str) -> dict:
+    if role == "student":
+        d.pop("internal_notes", None)
+    return d
+
+
+@app.post("/api/jobs")
+def create_job(body: JobInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    skills = list(dict.fromkeys(_normalize_skill(x) for x in body.required_skills if x.strip()))
+    if not skills:
+        raise HTTPException(422, "At least one required skill is needed")
+    date_val, open_val, close_val, clean_branches, clean_years, clean_levels = _validate_drive_dates_and_restrictions(
+        body.date_text,
+        body.application_open_date,
+        body.application_close_date,
+        body.allowed_branches,
+        body.allowed_graduation_years,
+        skills,
+        body.required_skill_levels,
+    )
+    with connection() as c:
+        cur = c.execute(
+            "INSERT INTO jobs("
+            "tenant_id, company, title, role_type, min_cgpa, max_backlogs, required_skills, date_text, rule_version, "
+            "opportunity_kind, location, description, allowed_branches, allowed_graduation_years, required_skill_levels, "
+            "application_open_date, application_close_date, owner_officer_id"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                u["tenant_id"],
+                body.company.strip(),
+                body.title.strip(),
+                body.role_type.strip(),
+                body.min_cgpa,
+                body.max_backlogs,
+                json.dumps(skills),
+                date_val,
+                body.opportunity_kind,
+                body.location.strip(),
+                body.description.strip(),
+                json.dumps(clean_branches),
+                json.dumps(clean_years),
+                json.dumps(clean_levels),
+                open_val,
+                close_val,
+                u["id"],
+            ),
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "drive.created",
+            {
+                "job_id": cur.lastrowid,
+                "required_skills": skills,
+                "opportunity_kind": body.opportunity_kind,
+                "application_open_date": open_val,
+                "application_close_date": close_val,
+            },
+        )
+        return {
+            "id": cur.lastrowid,
+            "state": "upcoming",
+            "rule_version": 1,
+            "opportunity_kind": body.opportunity_kind,
+            "allowed_branches": clean_branches,
+            "allowed_graduation_years": clean_years,
+            "application_open_date": open_val,
+            "application_close_date": close_val,
+            "owner_officer_id": u["id"],
+        }
+
+
+_DRIVE_STATE_TRANSITIONS: dict[str, set[str]] = {
+    "upcoming": {"open", "closed"},
+    "open": {"closed", "completed"},
+    "closed": {"open", "completed"},
+    "completed": set(),
+}
+
+
+@app.patch("/api/jobs/{job_id}/state")
+def update_job_state(job_id: int, body: JobStateInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    with connection() as c:
+        job = get_job(c, u, job_id)
+        current_state = job["state"]
+        if body.state == current_state:
+            return {"id": job_id, "state": current_state, "unchanged": True}
+        allowed = _DRIVE_STATE_TRANSITIONS.get(current_state, set())
+        if body.state not in allowed:
+            raise HTTPException(
+                409,
+                f"Invalid drive state transition from '{current_state}' to '{body.state}'",
+            )
+        c.execute("UPDATE jobs SET state=? WHERE id=? AND tenant_id=?", (body.state, job_id, u["tenant_id"]))
+        log_event(c, u["tenant_id"], u["id"], "drive.state_changed", {"job_id": job_id, "previous_state": current_state, "state": body.state})
+    return {"id": job_id, "state": body.state}
+
+
+TASKS = {
+    "Python": ["Build a Python API endpoint with tests", "Explain and refactor a project function under review"],
+    "SQL": ["Solve two JOIN and aggregation exercises", "Build a database-backed API and document its queries"],
+    "REST APIs": ["Implement and test pagination and error codes", "Document a versioned API contract"],
+    "C++": ["Explain memory ownership in a sample firmware routine", "Modify a C++ sensor parser and run unit tests"],
+    "Embedded Systems": ["Implement a sensor interface in a simulator", "Demonstrate an error-recovery strategy"],
+    "PCB Design": ["Explain a power-path schematic", "Validate a board netlist against interface requirements"],
+    "Git": ["Create a reviewed pull request demonstrating a clear change"],
+    "JavaScript": ["Build and test a client-side data form"],
+}
+
+
+def eligibility(c, u, student_id: int, job: dict):
+    student = c.execute(
+        "SELECT branch, cgpa, backlogs, academic_verified, academic_verified_at "
+        "FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+        (student_id, u["tenant_id"]),
+    ).fetchone()
+    if not student:
+        raise HTTPException(404, "Student not found")
+
+    skills, _ = get_profile(c, student_id, u["tenant_id"])
+    skill_by_key = {x["name"].strip().casefold(): x for x in skills}
+
+    verified_matched: list[str] = []
+    evidence_linked_pending: list[str] = []
+    claimed_unverified: list[str] = []
+    expired_needs_reverification: list[str] = []
+    missing_unclaimed: list[str] = []
+    missing: list[str] = []
+
+    criteria: list[dict] = []
+    reasons: list[str] = []
+    has_unknown_criterion = False
+
+    academics_known = (
+        bool(student["academic_verified"])
+        and student["cgpa"] is not None
+        and student["backlogs"] is not None
+    )
+
+    if not academics_known:
+        has_unknown_criterion = True
+        criteria.append({
+            "criterion": "academic_verification",
+            "status": "unknown",
+            "required": "College-verified academic record",
+            "actual": "Unverified / pending",
+            "explanation": "College has not yet verified official CGPA and backlog count.",
+        })
+        criteria.append({
+            "criterion": "cgpa",
+            "status": "unknown",
+            "required": job["min_cgpa"],
+            "actual": None,
+            "explanation": "CGPA cannot be evaluated until verified by your college.",
+        })
+        criteria.append({
+            "criterion": "backlogs",
+            "status": "unknown",
+            "required": job["max_backlogs"],
+            "actual": None,
+            "explanation": "Backlog count cannot be evaluated until verified by your college.",
+        })
+        reasons.append("Academic standing (CGPA/backlogs) is unverified by your college")
+    else:
+        criteria.append({
+            "criterion": "academic_verification",
+            "status": "met",
+            "required": "College-verified academic record",
+            "actual": "Verified",
+            "explanation": f"Verified by college ({student['academic_verified_at'] or 'legacy verified record'}).",
+        })
+        cgpa_ok = float(student["cgpa"]) >= float(job["min_cgpa"])
+        criteria.append({
+            "criterion": "cgpa",
+            "status": "met" if cgpa_ok else "unmet",
+            "required": job["min_cgpa"],
+            "actual": student["cgpa"],
+            "explanation": (
+                f"CGPA {float(student['cgpa']):.1f} meets minimum {float(job['min_cgpa']):.1f}"
+                if cgpa_ok
+                else f"CGPA {float(student['cgpa']):.1f} below required {float(job['min_cgpa']):.1f}"
+            ),
+        })
+        if not cgpa_ok:
+            reasons.append(f"CGPA {float(student['cgpa']):.1f} below required {float(job['min_cgpa']):.1f}")
+
+        backlogs_ok = int(student["backlogs"]) <= int(job["max_backlogs"])
+        criteria.append({
+            "criterion": "backlogs",
+            "status": "met" if backlogs_ok else "unmet",
+            "required": job["max_backlogs"],
+            "actual": student["backlogs"],
+            "explanation": (
+                f"{int(student['backlogs'])} backlog(s) within maximum {int(job['max_backlogs'])}"
+                if backlogs_ok
+                else f"{int(student['backlogs'])} backlog(s), maximum {int(job['max_backlogs'])}"
+            ),
+        })
+        if not backlogs_ok:
+            reasons.append(f"{int(student['backlogs'])} backlog(s), maximum {int(job['max_backlogs'])}")
+
+    allowed_branches = job.get("allowed_branches") or []
+    if allowed_branches:
+        st_branch = (student["branch"] or "").strip()
+        br_ok = bool(st_branch) and any(st_branch.casefold() == b.strip().casefold() for b in allowed_branches)
+        criteria.append({
+            "criterion": "branch",
+            "status": "met" if br_ok else "unmet",
+            "required": allowed_branches,
+            "actual": st_branch or None,
+            "explanation": (
+                f"Branch '{st_branch}' is eligible for this drive."
+                if br_ok
+                else f"Branch '{st_branch or 'unset'}' is not in allowed branches: {', '.join(allowed_branches)}."
+            ),
+        })
+        if not br_ok:
+            reasons.append(f"Branch '{st_branch or 'unset'}' not eligible (allowed: {', '.join(allowed_branches)})")
+
+    allowed_years = job.get("allowed_graduation_years") or []
+    if allowed_years:
+        sp = c.execute(
+            "SELECT graduation_year FROM student_profiles WHERE user_id=? AND tenant_id=?",
+            (student_id, u["tenant_id"]),
+        ).fetchone()
+        grad_year = sp["graduation_year"] if sp else None
+        if grad_year is None:
+            has_unknown_criterion = True
+            criteria.append({
+                "criterion": "graduation_year",
+                "status": "unknown",
+                "required": allowed_years,
+                "actual": None,
+                "explanation": f"Graduation year is unset in student profile (required: {', '.join(str(y) for y in allowed_years)}).",
+            })
+            reasons.append(f"Graduation year unset (required: {', '.join(str(y) for y in allowed_years)})")
+        else:
+            yr_ok = int(grad_year) in {int(y) for y in allowed_years}
+            criteria.append({
+                "criterion": "graduation_year",
+                "status": "met" if yr_ok else "unmet",
+                "required": allowed_years,
+                "actual": grad_year,
+                "explanation": (
+                    f"Graduation year {grad_year} matches drive cohort."
+                    if yr_ok
+                    else f"Graduation year {grad_year} not in allowed cohort: {', '.join(str(y) for y in allowed_years)}."
+                ),
+            })
+            if not yr_ok:
+                reasons.append(f"Graduation year {grad_year} not in allowed cohort ({', '.join(str(y) for y in allowed_years)})")
+
+    req_skill_levels = job.get("required_skill_levels") or {}
+    req_skill_levels_ci = {k.strip().casefold(): v for k, v in req_skill_levels.items()}
+    unresolved_level_requirements: list[dict] = []
+
+    for req_skill in job["required_skills"]:
+        entry = skill_by_key.get(req_skill.strip().casefold())
+        state = entry["state"] if entry else "missing"
+        req_level = req_skill_levels_ci.get(req_skill.strip().casefold(), "verified")
+        if req_level != "verified":
+            # M5-DEF-01: No approved rubric-to-level equivalence contract exists; fail closed.
+            has_unknown_criterion = True
+            unresolved_level_requirements.append({
+                "skill": req_skill,
+                "requested_level": req_level,
+                "reason": "No approved rubric-to-level equivalence contract exists",
+            })
+            if state == "verified":
+                verified_matched.append(req_skill)
+            else:
+                missing.append(req_skill)
+                if state == "evidence-linked":
+                    evidence_linked_pending.append(req_skill)
+                elif state == "claimed":
+                    claimed_unverified.append(req_skill)
+                elif state == "expired":
+                    expired_needs_reverification.append(req_skill)
+                else:
+                    missing_unclaimed.append(req_skill)
+            expl = (
+                f"Competency level '{req_level}' for '{req_skill}' cannot be deterministically evaluated "
+                "without an approved rubric-to-level contract (manual officer review required)."
+            )
+            criteria.append({
+                "criterion": f"skill:{req_skill}",
+                "status": "unknown",
+                "required": req_level,
+                "actual": state,
+                "explanation": expl,
+            })
+            reasons.append(expl)
+        elif state == "verified":
+            verified_matched.append(req_skill)
+            criteria.append({
+                "criterion": f"skill:{req_skill}",
+                "status": "met",
+                "required": "verified",
+                "actual": "verified",
+                "explanation": f"{req_skill} is independently reviewed and unexpired.",
+            })
+        else:
+            missing.append(req_skill)
+            if state == "evidence-linked":
+                evidence_linked_pending.append(req_skill)
+                expl = f"{req_skill} has submitted evidence awaiting independent reviewer assessment."
+            elif state == "claimed":
+                claimed_unverified.append(req_skill)
+                expl = f"{req_skill} is self-claimed with no submitted evidence yet."
+            elif state == "expired":
+                expired_needs_reverification.append(req_skill)
+                expl = f"{req_skill} verification has expired and requires re-assessment."
+            else:
+                missing_unclaimed.append(req_skill)
+                expl = f"{req_skill} has not been claimed or evidenced yet."
+            criteria.append({
+                "criterion": f"skill:{req_skill}",
+                "status": "unmet",
+                "required": "verified",
+                "actual": state,
+                "explanation": expl,
+            })
+
+    if missing:
+        reasons.append("Missing verified skills: " + ", ".join(missing))
+
+    if has_unknown_criterion:
+        status = "unknown_pending_verification"
+        is_eligible = False
+    elif reasons:
+        status = "ineligible"
+        is_eligible = False
+    else:
+        status = "eligible"
+        is_eligible = True
+
+    return {
+        "status": status,
+        "eligible": is_eligible,
+        "deterministic": True,
+        "academic_verified": bool(student["academic_verified"]),
+        "academic_verified_at": student["academic_verified_at"],
+        "criteria": criteria,
+        "skill_breakdown": {
+            "verified_matched": verified_matched,
+            "evidence_linked_pending": evidence_linked_pending,
+            "claimed_unverified": claimed_unverified,
+            "expired_needs_reverification": expired_needs_reverification,
+            "missing_unclaimed": missing_unclaimed,
+        },
+        "reasons": reasons,
+        "missing_skills": missing,
+        "rule_version": job["rule_version"],
+        "required_skills": job["required_skills"],
+        "cgpa_rule": job["min_cgpa"],
+        "backlog_rule": job["max_backlogs"],
+        "allowed_branches": allowed_branches,
+        "allowed_graduation_years": allowed_years,
+        "required_skill_levels": req_skill_levels,
+        "unresolved_level_requirements": unresolved_level_requirements,
+        "explanation": "Only unexpired, independently reviewed skills and college-verified academic records count toward eligibility. This check is advisory until officer review.",
+    }
+
+
+@app.get("/api/me/skill-gaps")
+def my_skill_gaps(job_id: int | None = None, u=Depends(principal)):
+    role_check(u, "student")
+    now = utc_now()
+    with connection() as c:
+        if job_id is not None:
+            jobs_list = [get_job(c, u, job_id)]
+        else:
+            jobs_list = [
+                get_job(c, u, r["id"])
+                for r in c.execute("SELECT id FROM jobs WHERE tenant_id=? ORDER BY date_text", (u["tenant_id"],))
+            ]
+        skills, evidences = get_profile(c, u["id"], u["tenant_id"])
+        skill_by_key = {s["name"].strip().casefold(): s for s in skills}
+        ev_by_skill: dict[str, list[dict]] = {}
+        for ev in evidences:
+            ev_by_skill.setdefault(ev["skill"].strip().casefold(), []).append(ev)
+
+        actions_raw = c.execute(
+            "SELECT * FROM learning_actions WHERE tenant_id=? AND user_id=? ORDER BY id DESC",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        links_raw = c.execute(
+            "SELECT lae.action_id, e.id AS evidence_id, e.skill, e.kind, e.title, e.status, e.expires_at, e.verified_at, e.rubric_code "
+            "FROM learning_action_evidence lae JOIN evidence e ON e.id=lae.evidence_id AND e.tenant_id=lae.tenant_id "
+            "WHERE lae.tenant_id=? AND e.user_id=? ORDER BY e.id DESC",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        links_by_action: dict[int, list[dict]] = {}
+        for lr in links_raw:
+            links_by_action.setdefault(lr["action_id"], []).append(as_dict(lr))
+        actions_by_skill: dict[str, list[dict]] = {}
+        for ar in actions_raw:
+            ad = as_dict(ar)
+            try:
+                ad["reference_resources"] = json.loads(ad["reference_resources"] or "[]")
+            except json.JSONDecodeError:
+                ad["reference_resources"] = []
+            ad["linked_evidence"] = links_by_action.get(ad["id"], [])
+            actions_by_skill.setdefault(ad["skill"].strip().casefold(), []).append(ad)
+
+        app_rows = c.execute(
+            "SELECT id, job_id, status, reason, applied_at, reviewed_at, rule_snapshot "
+            "FROM applications WHERE tenant_id=? AND user_id=?",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        app_by_job = {r["job_id"]: {**as_dict(r), "rule_snapshot": json.loads(r["rule_snapshot"])} for r in app_rows}
+
+        opportunities = []
+        total_gaps = 0
+        open_actions = sum(1 for ar in actions_raw if ar["status"] != "completed")
+        expired_count = 0
+        pending_review_ev = sum(1 for ev in evidences if ev["status"] == "submitted")
+
+        for j in jobs_list:
+            e = eligibility(c, u, u["id"], j)
+            latest_dec_row = c.execute(
+                "SELECT d.*, j2.company, j2.title AS job_title FROM eligibility_decisions d "
+                "JOIN jobs j2 ON j2.id=d.job_id AND j2.tenant_id=d.tenant_id "
+                "WHERE d.tenant_id=? AND d.user_id=? AND d.job_id=? ORDER BY d.id DESC LIMIT 1",
+                (u["tenant_id"], u["id"], j["id"]),
+            ).fetchone()
+            latest_decision = _decode_decision_row(latest_dec_row) if latest_dec_row else None
+
+            gap_items = []
+            for req_skill in j["required_skills"]:
+                sk_key = req_skill.strip().casefold()
+                prof_entry = skill_by_key.get(sk_key)
+                state = prof_entry["state"] if prof_entry else "missing"
+                sk_ev = ev_by_skill.get(sk_key, [])
+                if state == "verified":
+                    reason = "Verified and unexpired; satisfies this competency requirement."
+                elif state == "evidence-linked":
+                    reason = "Submitted evidence exists but awaits independent human verification; does not yet count as verified."
+                    total_gaps += 1
+                elif state == "claimed":
+                    reason = "Self-claimed only with no submitted evidence; unverified claims never satisfy eligibility."
+                    total_gaps += 1
+                elif state == "expired":
+                    reason = "Prior verification expired; re-verification with updated evidence is required."
+                    total_gaps += 1
+                    expired_count += 1
+                else:
+                    reason = "Missing competency; not claimed or evidenced yet."
+                    total_gaps += 1
+                res = _local_resources_for_skill(req_skill)
+                resubmittable_ev = [
+                    {"id": ev["id"], "title": ev["title"], "status": ev["status"], "expires_at": ev["expires_at"]}
+                    for ev in sk_ev
+                    if ev["status"] == "rejected" or (ev["status"] == "verified" and ev["expires_at"] and ev["expires_at"] <= now)
+                ]
+                gap_items.append({
+                    "skill": req_skill,
+                    "state": state,
+                    "is_verified": state == "verified",
+                    "verified_fact": state == "verified",
+                    "affects_eligibility": state != "verified",
+                    "reason": reason,
+                    "suggested_activity": res["suggested_activity"],
+                    "reference_resources": res["reference_resources"],
+                    "evidence_items": sk_ev,
+                    "resubmittable_evidence": resubmittable_ev,
+                    "learning_actions": actions_by_skill.get(sk_key, []),
+                })
+            opportunities.append({
+                "job": j,
+                "eligibility": e,
+                "gap_items": gap_items,
+                "latest_decision": latest_decision,
+                "application": app_by_job.get(j["id"]),
+            })
+
+    return {
+        "summary": {
+            "opportunities": len(opportunities),
+            "total_gap_entries": total_gaps,
+            "open_learning_actions": open_actions,
+            "evidence_awaiting_review": pending_review_ev,
+            "expired_competencies": expired_count,
+        },
+        "opportunities": opportunities,
+        "notice": "Completing a learning action does NOT verify a competency. Only independent human review verifies skills.",
+    }
+
+
+@app.get("/api/learning/actions")
+def list_learning_actions(
+    skill: str = "",
+    status: str = "",
+    job_id: int | None = None,
+    u=Depends(principal),
+):
+    role_check(u, "student")
+    where = ["tenant_id=?", "user_id=?"]
+    params: list = [u["tenant_id"], u["id"]]
+    if skill.strip():
+        where.append("LOWER(skill)=LOWER(?)")
+        params.append(skill.strip())
+    if status.strip():
+        where.append("status=?")
+        params.append(status.strip())
+    if job_id is not None:
+        where.append("job_id=?")
+        params.append(job_id)
+    with connection() as c:
+        rows = c.execute(
+            f"SELECT * FROM learning_actions WHERE {' AND '.join(where)} ORDER BY id DESC",
+            params,
+        ).fetchall()
+        links = c.execute(
+            "SELECT lae.action_id, e.id AS evidence_id, e.skill, e.kind, e.title, e.status, e.expires_at, e.verified_at, e.rubric_code, e.review_note, e.supersedes_evidence_id "
+            "FROM learning_action_evidence lae JOIN evidence e ON e.id=lae.evidence_id AND e.tenant_id=lae.tenant_id "
+            "WHERE lae.tenant_id=? AND e.user_id=? ORDER BY e.id DESC",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        links_map: dict[int, list[dict]] = {}
+        for lr in links:
+            links_map.setdefault(lr["action_id"], []).append(as_dict(lr))
+        out = []
+        for r in rows:
+            d = as_dict(r)
+            try:
+                d["reference_resources"] = json.loads(d["reference_resources"] or "[]")
+            except json.JSONDecodeError:
+                d["reference_resources"] = []
+            d["linked_evidence"] = links_map.get(d["id"], [])
+            out.append(d)
+    return {
+        "actions": out,
+        "notice": "Learning actions track preparation only; they never self-verify competencies or modify eligibility directly.",
+    }
+
+
+@app.post("/api/learning/actions", status_code=201)
+def create_learning_action(body: LearningActionCreateInput, u=Depends(principal)):
+    role_check(u, "student")
+    skill = _normalize_skill(body.skill)
+    if len(skill) < 2:
+        raise HTTPException(422, "Skill name must be at least 2 characters")
+    if body.target_date:
+        try:
+            datetime.strptime(body.target_date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(422, "Invalid target_date format (expected YYYY-MM-DD)")
+    local_res = _local_resources_for_skill(skill)
+    suggested = body.suggested_activity.strip() or local_res["suggested_activity"]
+    resources = [r.strip()[:250] for r in body.reference_resources if r.strip()][:6] or local_res["reference_resources"]
+    now = utc_now()
+    with connection() as c:
+        if body.job_id is not None:
+            get_job(c, u, body.job_id)
+        cur = c.execute(
+            """
+            INSERT INTO learning_actions(
+                tenant_id, user_id, job_id, skill, objective, description,
+                suggested_activity, reference_resources, target_date, status,
+                completion_notes, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                u["tenant_id"],
+                u["id"],
+                body.job_id,
+                skill,
+                body.objective.strip(),
+                body.description.strip(),
+                suggested,
+                json.dumps(resources),
+                body.target_date,
+                body.status,
+                body.completion_notes.strip(),
+                now,
+                now,
+            ),
+        )
+        aid = cur.lastrowid
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "learning_action.created",
+            {"action_id": aid, "skill": skill, "job_id": body.job_id, "status": body.status},
+        )
+        row = c.execute("SELECT * FROM learning_actions WHERE id=?", (aid,)).fetchone()
+        out = as_dict(row)
+        out["reference_resources"] = json.loads(out["reference_resources"] or "[]")
+        out["linked_evidence"] = []
+    return {
+        **out,
+        "notice": "Action created. Completing this action does not verify the competency.",
+    }
+
+
+@app.patch("/api/learning/actions/{action_id}")
+def update_learning_action(action_id: int, body: LearningActionUpdateInput, u=Depends(principal)):
+    role_check(u, "student")
+    now = utc_now()
+    with connection() as c:
+        row = c.execute(
+            "SELECT * FROM learning_actions WHERE id=? AND tenant_id=? AND user_id=?",
+            (action_id, u["tenant_id"], u["id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Learning action not found")
+        new_obj = body.objective.strip() if body.objective is not None else row["objective"]
+        new_desc = body.description.strip() if body.description is not None else row["description"]
+        new_act = body.suggested_activity.strip() if body.suggested_activity is not None else row["suggested_activity"]
+        if body.target_date is None:
+            new_date = row["target_date"]
+        elif body.target_date.strip() == "":
+            new_date = None
+        else:
+            try:
+                datetime.strptime(body.target_date.strip(), "%Y-%m-%d")
+            except ValueError:
+                raise HTTPException(422, "Invalid target_date format (expected YYYY-MM-DD)")
+            new_date = body.target_date.strip()
+        new_status = body.status if body.status is not None else row["status"]
+        new_notes = body.completion_notes.strip() if body.completion_notes is not None else row["completion_notes"]
+        c.execute(
+            """
+            UPDATE learning_actions
+            SET objective=?, description=?, suggested_activity=?, target_date=?,
+                status=?, completion_notes=?, updated_at=?
+            WHERE id=? AND tenant_id=? AND user_id=?
+            """,
+            (new_obj, new_desc, new_act, new_date, new_status, new_notes, now, action_id, u["tenant_id"], u["id"]),
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "learning_action.updated",
+            {"action_id": action_id, "previous_status": row["status"], "status": new_status},
+        )
+        updated = as_dict(c.execute("SELECT * FROM learning_actions WHERE id=?", (action_id,)).fetchone())
+        updated["reference_resources"] = json.loads(updated["reference_resources"] or "[]")
+    return {
+        **updated,
+        "notice": "Action updated. Completing a learning action never verifies a competency automatically.",
+    }
+
+
+@app.post("/api/learning/actions/{action_id}/link-evidence")
+def link_action_evidence(action_id: int, body: LinkActionEvidenceInput, u=Depends(principal)):
+    role_check(u, "student")
+    now = utc_now()
+    with connection() as c:
+        action = c.execute(
+            "SELECT * FROM learning_actions WHERE id=? AND tenant_id=? AND user_id=?",
+            (action_id, u["tenant_id"], u["id"]),
+        ).fetchone()
+        if not action:
+            raise HTTPException(404, "Learning action not found")
+        ev = c.execute(
+            "SELECT id, user_id, skill, status FROM evidence WHERE id=? AND tenant_id=?",
+            (body.evidence_id, u["tenant_id"]),
+        ).fetchone()
+        if not ev or ev["user_id"] != u["id"]:
+            raise HTTPException(404, "Evidence not found")
+        if ev["skill"].strip().casefold() != action["skill"].strip().casefold():
+            raise HTTPException(400, "Evidence competency must match the learning action competency")
+        c.execute(
+            "INSERT OR IGNORE INTO learning_action_evidence(action_id, evidence_id, tenant_id, linked_at) "
+            "VALUES (?, ?, ?, ?)",
+            (action_id, ev["id"], u["tenant_id"], now),
+        )
+        new_status = action["status"]
+        if action["status"] in ("planned", "in_progress"):
+            new_status = "evidence_submitted"
+            c.execute(
+                "UPDATE learning_actions SET status='evidence_submitted', updated_at=? WHERE id=? AND tenant_id=? AND user_id=?",
+                (now, action_id, u["tenant_id"], u["id"]),
+            )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "learning_action.evidence_linked",
+            {"action_id": action_id, "evidence_id": ev["id"]},
+        )
+    return {
+        "action_id": action_id,
+        "evidence_id": ev["id"],
+        "action_status": new_status,
+        "evidence_status": ev["status"],
+    }
+
+
+@app.post("/api/learning/actions/{action_id}/submit-evidence", status_code=201)
+def submit_action_evidence(action_id: int, body: ActionEvidenceSubmitInput, u=Depends(principal)):
+    role_check(u, "student")
+    if body.kind == "github" and not u["github_consent"]:
+        raise HTTPException(400, "Enable GitHub consent first")
+    try:
+        clean_url = validate_https_url(body.source_url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    now = utc_now()
+    with connection() as c:
+        action = c.execute(
+            "SELECT * FROM learning_actions WHERE id=? AND tenant_id=? AND user_id=?",
+            (action_id, u["tenant_id"], u["id"]),
+        ).fetchone()
+        if not action:
+            raise HTTPException(404, "Learning action not found")
+        _validate_supersedes_evidence(c, u["tenant_id"], u["id"], action["skill"], body.supersedes_evidence_id)
+        canonical = _upsert_claim(c, u["tenant_id"], u["id"], action["skill"])
+        cur = c.execute(
+            "INSERT INTO evidence(tenant_id, user_id, skill, kind, title, source_url, details, status, supersedes_evidence_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?)",
+            (
+                u["tenant_id"],
+                u["id"],
+                canonical,
+                body.kind,
+                body.title.strip(),
+                clean_url,
+                body.details.strip(),
+                body.supersedes_evidence_id,
+                now,
+            ),
+        )
+        eid = cur.lastrowid
+        c.execute(
+            "INSERT INTO learning_action_evidence(action_id, evidence_id, tenant_id, linked_at) VALUES (?, ?, ?, ?)",
+            (action_id, eid, u["tenant_id"], now),
+        )
+        c.execute(
+            "UPDATE learning_actions SET status='evidence_submitted', updated_at=? WHERE id=? AND tenant_id=? AND user_id=?",
+            (now, action_id, u["tenant_id"], u["id"]),
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "evidence.submitted",
+            {"evidence_id": eid, "kind": body.kind, "action_id": action_id, "supersedes_evidence_id": body.supersedes_evidence_id},
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "learning_action.evidence_linked",
+            {"action_id": action_id, "evidence_id": eid},
+        )
+    return {
+        "evidence_id": eid,
+        "action_id": action_id,
+        "skill": canonical,
+        "status": "submitted",
+        "action_status": "evidence_submitted",
+        "supersedes_evidence_id": body.supersedes_evidence_id,
+        "message": "Evidence submitted and linked for independent human review, not verified",
+    }
+
+
+@app.post("/api/me/eligibility/recalculate")
+def recalculate_my_eligibility(body: RecalculateEligibilityInput | None = None, u=Depends(principal)):
+    role_check(u, "student")
+    job_id_f = body.job_id if body else None
+    now = utc_now()
+    with connection() as c:
+        if job_id_f is not None:
+            get_job(c, u, job_id_f)
+        expired_rows = c.execute(
+            "SELECT id, skill, expires_at FROM evidence "
+            "WHERE tenant_id=? AND user_id=? AND status='verified' AND expires_at IS NOT NULL AND expires_at <= ?",
+            (u["tenant_id"], u["id"], now),
+        ).fetchall()
+        expired_skills = sorted({r["skill"] for r in expired_rows})
+        for er in expired_rows:
+            log_event(
+                c,
+                u["tenant_id"],
+                u["id"],
+                "competency.expired",
+                {"evidence_id": er["id"], "skill": er["skill"], "expired_at": er["expires_at"]},
+            )
+        trigger = "competency_expired" if expired_rows else "manual_recheck"
+        decisions = _recalculate_for_student(
+            c,
+            u["tenant_id"],
+            u["id"],
+            u["id"],
+            trigger_event=trigger,
+            trigger_ref_id=expired_rows[0]["id"] if expired_rows else None,
+            job_id_filter=job_id_f,
+            record_unchanged=True,
+        )
+    return {
+        "trigger_event": trigger,
+        "expired_skills": expired_skills,
+        "decisions": decisions,
+    }
+
+
+@app.get("/api/me/decision-history")
+def my_decision_history(job_id: int | None = None, u=Depends(principal)):
+    role_check(u, "student")
+    where = ["d.tenant_id=?", "d.user_id=?"]
+    params: list = [u["tenant_id"], u["id"]]
+    if job_id is not None:
+        where.append("d.job_id=?")
+        params.append(job_id)
+    with connection() as c:
+        rows = c.execute(
+            f"""
+            SELECT d.*, j.company, j.title AS job_title, actor.name AS actor_name
+            FROM eligibility_decisions d
+            JOIN jobs j ON j.id=d.job_id AND j.tenant_id=d.tenant_id
+            JOIN users actor ON actor.id=d.actor_id AND actor.tenant_id=d.tenant_id
+            WHERE {' AND '.join(where)}
+            ORDER BY d.id DESC
+            """,
+            params,
+        ).fetchall()
+        decisions = [_decode_decision_row(r) for r in rows]
+
+        timeline: list[dict] = []
+        for d in decisions:
+            timeline.append({
+                "kind": f"eligibility_{d['trigger_event']}",
+                "timestamp": d["created_at"],
+                "title": f"{d['company']} · {d['job_title']} → {d['new_status']}",
+                "detail": d["application_status_note"],
+                "rule_version": d["rule_version"],
+            })
+        for la in c.execute(
+            "SELECT id, skill, objective, status, updated_at FROM learning_actions WHERE tenant_id=? AND user_id=?",
+            (u["tenant_id"], u["id"]),
+        ):
+            timeline.append({
+                "kind": "learning_action",
+                "timestamp": la["updated_at"],
+                "title": f"Action #{la['id']} ({la['skill']}): {la['status']}",
+                "detail": la["objective"],
+                "rule_version": None,
+            })
+        for ev in c.execute(
+            "SELECT id, skill, title, status, created_at, verified_at, expires_at FROM evidence WHERE tenant_id=? AND user_id=?",
+            (u["tenant_id"], u["id"]),
+        ):
+            timeline.append({
+                "kind": f"evidence_{ev['status']}",
+                "timestamp": ev["verified_at"] or ev["created_at"],
+                "title": f"Evidence #{ev['id']} ({ev['skill']}): {ev['status']}",
+                "detail": ev["title"],
+                "rule_version": None,
+            })
+        timeline.sort(key=lambda x: x["timestamp"] or "", reverse=True)
+    return {"decisions": decisions, "timeline": timeline}
+
+
+@app.get("/api/officer/students/{student_id}/decision-history")
+def officer_student_decision_history(student_id: int, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    with connection() as c:
+        st = c.execute(
+            "SELECT id, name, branch, academic_verified FROM users "
+            "WHERE id=? AND tenant_id=? AND role='student' AND erased_at IS NULL",
+            (student_id, u["tenant_id"]),
+        ).fetchone()
+        if not st:
+            raise HTTPException(404, "Student not found")
+        rows = c.execute(
+            """
+            SELECT d.*, j.company, j.title AS job_title, actor.name AS actor_name
+            FROM eligibility_decisions d
+            JOIN jobs j ON j.id=d.job_id AND j.tenant_id=d.tenant_id
+            JOIN users actor ON actor.id=d.actor_id AND actor.tenant_id=d.tenant_id
+            WHERE d.tenant_id=? AND d.user_id=?
+            ORDER BY d.id DESC
+            """,
+            (u["tenant_id"], student_id),
+        ).fetchall()
+        decisions = [_decode_decision_row(r) for r in rows]
+    return {"student": as_dict(st), "decisions": decisions}
+
+
+@app.get("/api/me/opportunity-matches")
+def my_opportunity_matches(
+    opportunity_kind: str = "",
+    state: str = "",
+    skill: str = "",
+    eligibility_status: str = "",
+    u=Depends(principal),
+):
+    role_check(u, "student")
+    ok_f = opportunity_kind.strip().lower()
+    st_f = state.strip().lower()
+    sk_f = skill.strip().casefold()
+    es_f = eligibility_status.strip().lower()
+
+    with connection() as c:
+        jobs_list = [
+            get_job(c, u, r["id"])
+            for r in c.execute("SELECT id FROM jobs WHERE tenant_id=? ORDER BY date_text", (u["tenant_id"],))
+        ]
+        progress_rows = c.execute(
+            "SELECT skill, task_title, status FROM learning_progress WHERE tenant_id=? AND user_id=?",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        prog_map = {(r["skill"], r["task_title"]): r["status"] for r in progress_rows}
+
+        app_rows = c.execute(
+            "SELECT id, job_id, status, reason, applied_at, withdrawn_at, reviewed_at, rule_snapshot "
+            "FROM applications WHERE tenant_id=? AND user_id=?",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        app_by_job = {
+            r["job_id"]: {**as_dict(r), "rule_snapshot": json.loads(r["rule_snapshot"])}
+            for r in app_rows
+        }
+
+        appeal_rows = c.execute(
+            "SELECT id, job_id, reason, state, created_at, reviewed_at, review_note "
+            "FROM appeals WHERE tenant_id=? AND user_id=? ORDER BY id DESC",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        appeal_by_job: dict[int, dict] = {}
+        for r in appeal_rows:
+            appeal_by_job.setdefault(r["job_id"], as_dict(r))
+
+        items = []
+        counts = {
+            "total": 0,
+            "eligible": 0,
+            "ineligible": 0,
+            "unknown_pending_verification": 0,
+            "applied": 0,
+        }
+        for j in jobs_list:
+            if ok_f and (j.get("opportunity_kind") or "full_time").lower() != ok_f:
+                continue
+            if st_f and (j.get("state") or "upcoming").lower() != st_f:
+                continue
+            if sk_f and not any(sk_f in s.casefold() for s in j["required_skills"]):
+                continue
+            e = eligibility(c, u, u["id"], j)
+            if es_f and e["status"] != es_f:
+                continue
+
+            learning_path = []
+            for ms in e["missing_skills"]:
+                tasks = TASKS.get(ms, [f"Complete a reviewed practical project demonstrating {ms}"])
+                learning_path.append({
+                    "skill": ms,
+                    "tasks": [
+                        {"title": t, "status": prog_map.get((ms, t), "not_started")}
+                        for t in tasks
+                    ],
+                })
+            app_obj = app_by_job.get(j["id"])
+            counts["total"] += 1
+            counts[e["status"]] = counts.get(e["status"], 0) + 1
+            if app_obj and app_obj["status"] != "withdrawn":
+                counts["applied"] += 1
+            items.append({
+                "job": j,
+                "eligibility": e,
+                "learning_path": learning_path,
+                "application": app_obj,
+                "latest_appeal": appeal_by_job.get(j["id"]),
+            })
+    return {"summary": counts, "items": items}
+
+
+@app.get("/api/me/placement-timeline")
+def my_placement_timeline(u=Depends(principal)):
+    role_check(u, "student")
+    events: list[dict] = []
+    with connection() as c:
+        apps = c.execute(
+            "SELECT a.id, a.job_id, a.status, a.reason, a.rule_snapshot, a.applied_at, a.withdrawn_at, a.reviewed_at, "
+            "j.company, j.title "
+            "FROM applications a JOIN jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id "
+            "WHERE a.tenant_id=? AND a.user_id=?",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        for a in apps:
+            snap = json.loads(a["rule_snapshot"])
+            rv = snap.get("rule_version")
+            events.append({
+                "kind": "application_submitted",
+                "timestamp": a["applied_at"],
+                "job_id": a["job_id"],
+                "company": a["company"],
+                "job_title": a["title"],
+                "status": "submitted",
+                "rule_version": rv,
+                "detail": f"Application #{a['id']} submitted under rule v{rv}.",
+            })
+            if a["withdrawn_at"]:
+                events.append({
+                    "kind": "application_withdrawn",
+                    "timestamp": a["withdrawn_at"],
+                    "job_id": a["job_id"],
+                    "company": a["company"],
+                    "job_title": a["title"],
+                    "status": "withdrawn",
+                    "rule_version": rv,
+                    "detail": f"Application #{a['id']} withdrawn by student.",
+                })
+            if a["reviewed_at"] and a["status"] in ("approved", "rejected"):
+                events.append({
+                    "kind": f"application_{a['status']}",
+                    "timestamp": a["reviewed_at"],
+                    "job_id": a["job_id"],
+                    "company": a["company"],
+                    "job_title": a["title"],
+                    "status": a["status"],
+                    "rule_version": rv,
+                    "detail": a["reason"] or f"Officer marked application {a['status']}.",
+                })
+
+        aps = c.execute(
+            "SELECT ap.id, ap.job_id, ap.reason, ap.state, ap.created_at, ap.reviewed_at, ap.review_note, "
+            "j.company, j.title "
+            "FROM appeals ap JOIN jobs j ON j.id=ap.job_id AND j.tenant_id=ap.tenant_id "
+            "WHERE ap.tenant_id=? AND ap.user_id=?",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        for ap in aps:
+            events.append({
+                "kind": "appeal_opened",
+                "timestamp": ap["created_at"],
+                "job_id": ap["job_id"],
+                "company": ap["company"],
+                "job_title": ap["title"],
+                "status": "open",
+                "rule_version": None,
+                "detail": ap["reason"],
+            })
+            if ap["reviewed_at"] and ap["state"] in ("resolved", "rejected"):
+                events.append({
+                    "kind": f"appeal_{ap['state']}",
+                    "timestamp": ap["reviewed_at"],
+                    "job_id": ap["job_id"],
+                    "company": ap["company"],
+                    "job_title": ap["title"],
+                    "status": ap["state"],
+                    "rule_version": None,
+                    "detail": ap["review_note"] or f"Appeal {ap['state']}.",
+                })
+
+    events.sort(key=lambda x: x["timestamp"] or "", reverse=True)
+    return {"events": events}
+
+
+@app.get("/api/jobs/{job_id}/match")
+def job_match(job_id: int, u=Depends(principal)):
+    role_check(u, "student")
+    with connection() as c:
+        j = get_job(c, u, job_id)
+        e = eligibility(c, u, u["id"], j)
+    return {
+        "job": j,
+        "eligibility": e,
+        "learning_path": [
+            {"skill": s, "tasks": TASKS.get(s, [f"Complete a reviewed practical project demonstrating {s}"])}
+            for s in e["missing_skills"]
+        ],
+    }
+
+
+@app.get("/api/learning/progress")
+def get_learning_progress(u=Depends(principal)):
+    role_check(u, "student")
+    with connection() as c:
+        rows = c.execute(
+            "SELECT id, skill, task_title, status, evidence_id, notes, updated_at "
+            "FROM learning_progress WHERE tenant_id=? AND user_id=? ORDER BY updated_at DESC",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+    return [as_dict(r) for r in rows]
+
+
+@app.post("/api/learning/progress")
+def upsert_learning_progress(body: LearningProgressInput, u=Depends(principal)):
+    role_check(u, "student")
+    skill = body.skill.strip()
+    task_title = body.task_title.strip()
+    now = utc_now()
+    with connection() as c:
+        if body.evidence_id is not None:
+            ev = c.execute(
+                "SELECT id FROM evidence WHERE id=? AND user_id=? AND tenant_id=?",
+                (body.evidence_id, u["id"], u["tenant_id"]),
+            ).fetchone()
+            if not ev:
+                raise HTTPException(404, "Referenced evidence not found")
+        c.execute(
+            """
+            INSERT INTO learning_progress(tenant_id, user_id, skill, task_title, status, evidence_id, notes, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(tenant_id, user_id, skill, task_title) DO UPDATE SET
+                status=excluded.status,
+                evidence_id=excluded.evidence_id,
+                notes=excluded.notes,
+                updated_at=excluded.updated_at
+            """,
+            (u["tenant_id"], u["id"], skill, task_title, body.status, body.evidence_id, body.notes.strip(), now),
+        )
+        log_event(c, u["tenant_id"], u["id"], "learning.progress_updated", {"skill": skill, "status": body.status})
+    return {"skill": skill, "task_title": task_title, "status": body.status, "updated_at": now}
+
+
+@app.put("/api/jobs/{job_id}/rules")
+def update_rules(job_id: int, body: RuleInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    skills = list(dict.fromkeys(_normalize_skill(x) for x in body.required_skills if x.strip()))
+    if not skills:
+        raise HTTPException(422, "At least one required skill is needed")
+    with connection() as c:
+        job = get_job(c, u, job_id)
+        if job["state"] in ("closed", "completed"):
+            raise HTTPException(409, "Cannot modify eligibility rules on a closed or completed drive")
+        # M5-DEF-03: Preserve omitted fields while allowing explicit empty lists/dicts/strings to clear restrictions.
+        if body.application_open_date is None:
+            open_in = job.get("application_open_date")
+        elif body.application_open_date.strip() == "":
+            open_in = None
+        else:
+            open_in = body.application_open_date.strip()
+        if body.application_close_date is None:
+            close_in = job.get("application_close_date")
+        elif body.application_close_date.strip() == "":
+            close_in = None
+        else:
+            close_in = body.application_close_date.strip()
+
+        _, open_val, close_val, clean_branches, clean_years, clean_levels = _validate_drive_dates_and_restrictions(
+            job["date_text"],
+            open_in,
+            close_in,
+            body.allowed_branches if body.allowed_branches is not None else job.get("allowed_branches", []),
+            body.allowed_graduation_years if body.allowed_graduation_years is not None else job.get("allowed_graduation_years", []),
+            skills,
+            body.required_skill_levels if body.required_skill_levels is not None else job.get("required_skill_levels", {}),
+        )
+        c.execute(
+            "UPDATE jobs SET min_cgpa=?, max_backlogs=?, required_skills=?, "
+            "allowed_branches=?, allowed_graduation_years=?, required_skill_levels=?, "
+            "application_open_date=?, application_close_date=?, rule_version=rule_version+1 "
+            "WHERE id=? AND tenant_id=?",
+            (
+                body.min_cgpa,
+                body.max_backlogs,
+                json.dumps(skills),
+                json.dumps(clean_branches),
+                json.dumps(clean_years),
+                json.dumps(clean_levels),
+                open_val,
+                close_val,
+                job_id,
+                u["tenant_id"],
+            ),
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "drive.rules_updated",
+            {"job_id": job_id, "previous_rule_version": job["rule_version"]},
+        )
+    return {"success": True, "rule_version": job["rule_version"] + 1}
+
+
+def _build_competency_snapshot(c, tenant_id: int, student_id: int) -> dict:
+    st = c.execute(
+        "SELECT branch, cgpa, backlogs, academic_verified, academic_verified_at "
+        "FROM users WHERE id=? AND tenant_id=?",
+        (student_id, tenant_id),
+    ).fetchone()
+    sp = c.execute(
+        "SELECT graduation_year FROM student_profiles WHERE user_id=? AND tenant_id=?",
+        (student_id, tenant_id),
+    ).fetchone()
+    skills, evidences = get_profile(c, student_id, tenant_id)
+    now = utc_now()
+    verified_ev_ids = [
+        ev["id"] for ev in evidences
+        if ev["status"] == "verified" and ev["expires_at"] and ev["expires_at"] > now
+    ]
+    return {
+        "captured_at": now,
+        "branch": st["branch"] if st else None,
+        "graduation_year": sp["graduation_year"] if sp else None,
+        "academic_verified": bool(st["academic_verified"]) if st else False,
+        "academic_verified_at": st["academic_verified_at"] if st else None,
+        "cgpa": st["cgpa"] if st else None,
+        "backlogs": st["backlogs"] if st else None,
+        "skills": [{"name": s["name"], "state": s["state"], "expires_at": s["expires_at"]} for s in skills],
+        "verified_evidence_ids": verified_ev_ids,
+    }
+
+
+@app.post("/api/jobs/{job_id}/apply")
+def apply(job_id: int, u=Depends(principal)):
+    role_check(u, "student")
+    now = utc_now()
+    today_utc = datetime.now(timezone.utc).date().isoformat()
+    with connection() as c:
+        j = get_job(c, u, job_id)
+        if j["state"] in ("closed", "completed"):
+            raise HTTPException(409, "This drive is closed and no longer accepts submissions")
+        open_d = j.get("application_open_date")
+        close_d = j.get("application_close_date")
+        if (open_d and today_utc < open_d) or (close_d and today_utc > close_d):
+            raise HTTPException(409, "Applications are outside the configured open/close window for this drive")
+        e = eligibility(c, u, u["id"], j)
+        if not e["eligible"]:
+            return {"status": "not_eligible", "decision": e, "next_step": "You may submit an eligibility appeal"}
+        comp_snap = _build_competency_snapshot(c, u["tenant_id"], u["id"])
+        prior = c.execute(
+            "SELECT id, status, pipeline_stage FROM applications WHERE tenant_id=? AND user_id=? AND job_id=?",
+            (u["tenant_id"], u["id"], job_id),
+        ).fetchone()
+        if prior:
+            if prior["status"] == "withdrawn":
+                c.execute(
+                    """
+                    UPDATE applications
+                    SET status='pending_officer_review', pipeline_stage='application_submitted',
+                        reason='', rule_snapshot=?, student_competency_snapshot=?,
+                        snapshot_immutable_at=?, applied_at=?,
+                        withdrawn_at=NULL, reviewed_by=NULL, reviewed_at=NULL
+                    WHERE id=? AND tenant_id=? AND user_id=?
+                    """,
+                    (
+                        json.dumps(e, sort_keys=True),
+                        json.dumps(comp_snap, sort_keys=True),
+                        now,
+                        now,
+                        prior["id"],
+                        u["tenant_id"],
+                        u["id"],
+                    ),
+                )
+                _record_stage_transition(
+                    c, u["tenant_id"], prior["id"], "withdrawn", "application_submitted",
+                    u["id"], u["role"], "Re-submitted application for officer screening.", "", now,
+                )
+                log_event(
+                    c,
+                    u["tenant_id"],
+                    u["id"],
+                    "application.reapplied",
+                    {"application_id": prior["id"], "job_id": job_id, "rule_version": j["rule_version"]},
+                )
+                _recalculate_for_student(
+                    c, u["tenant_id"], u["id"], u["id"],
+                    trigger_event="application_submitted", trigger_ref_id=prior["id"],
+                    job_id_filter=job_id, record_unchanged=True,
+                )
+                return {"status": "pending_officer_review", "pipeline_stage": "application_submitted", "application_id": prior["id"], "reapplied": True}
+            return {"status": prior["status"], "pipeline_stage": prior["pipeline_stage"], "application_id": prior["id"], "existing": True}
+        cur = c.execute(
+            "INSERT INTO applications("
+            "tenant_id, user_id, job_id, status, pipeline_stage, rule_snapshot, "
+            "student_competency_snapshot, snapshot_immutable_at, applied_at"
+            ") VALUES (?, ?, ?, 'pending_officer_review', 'application_submitted', ?, ?, ?, ?)",
+            (
+                u["tenant_id"],
+                u["id"],
+                job_id,
+                json.dumps(e, sort_keys=True),
+                json.dumps(comp_snap, sort_keys=True),
+                now,
+                now,
+            ),
+        )
+        app_id = cur.lastrowid
+        _record_stage_transition(
+            c, u["tenant_id"], app_id, None, "application_submitted",
+            u["id"], u["role"], "Application submitted with immutable rule and competency snapshot.", "", now,
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "application.created",
+            {"application_id": app_id, "job_id": job_id, "rule_version": j["rule_version"]},
+        )
+        _recalculate_for_student(
+            c, u["tenant_id"], u["id"], u["id"],
+            trigger_event="application_submitted", trigger_ref_id=app_id,
+            job_id_filter=job_id, record_unchanged=True,
+        )
+        return {"status": "pending_officer_review", "pipeline_stage": "application_submitted", "application_id": app_id}
+
+
+@app.post("/api/jobs/{job_id}/appeal")
+def appeal(job_id: int, body: AppealInput, u=Depends(principal)):
+    role_check(u, "student")
+    with connection() as c:
+        j = get_job(c, u, job_id)
+        if j["state"] in ("closed", "completed"):
+            raise HTTPException(409, "This drive is closed and no longer accepts submissions")
+        decision = eligibility(c, u, u["id"], j)
+        if decision["eligible"]:
+            raise HTTPException(400, "You satisfy the current eligibility rules; submit an application instead")
+        existing_open = c.execute(
+            "SELECT id FROM appeals WHERE tenant_id=? AND user_id=? AND job_id=? AND state='open'",
+            (u["tenant_id"], u["id"], job_id),
+        ).fetchone()
+        if existing_open:
+            raise HTTPException(409, "An open appeal already exists for this drive")
+        cur = c.execute(
+            "INSERT INTO appeals(tenant_id, user_id, job_id, reason, created_at) VALUES (?, ?, ?, ?, ?)",
+            (u["tenant_id"], u["id"], job_id, body.reason.strip(), utc_now()),
+        )
+        log_event(c, u["tenant_id"], u["id"], "eligibility.appealed", {"appeal_id": cur.lastrowid, "job_id": job_id})
+    return {"appeal_id": cur.lastrowid, "state": "open"}
+
+
+@app.get("/api/applications")
+def applications(u=Depends(principal)):
+    role_check(u, "officer", "college_admin", "student")
+    with connection() as c:
+        q = (
+            "SELECT a.*, j.company, j.title, us.name AS student_name "
+            "FROM applications a "
+            "JOIN jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id "
+            "JOIN users us ON us.id=a.user_id AND us.tenant_id=a.tenant_id "
+            "WHERE a.tenant_id=?"
+        )
+        params: list = [u["tenant_id"]]
+        if u["role"] == "student":
+            q += " AND a.user_id=?"
+            params.append(u["id"])
+        q += " ORDER BY a.id DESC"
+        rows = []
+        for r in c.execute(q, params):
+            d = as_dict(r)
+            d["rule_snapshot"] = _parse_json_safe(d.get("rule_snapshot"), {})
+            d["student_competency_snapshot"] = _parse_json_safe(d.get("student_competency_snapshot"), {})
+            rows.append(_strip_private_app_fields(d, u["role"]))
+        return rows
+
+
+def _cancel_open_schedules_for_application(
+    c, tenant_id: int, application_id: int, actor_id: int, reason: str, now: str
+) -> int:
+    """M5-DEF-02: Auto-cancel open/rescheduled schedules when an application is withdrawn or rejected."""
+    open_scheds = c.execute(
+        "SELECT id, scheduled_at FROM placement_schedules "
+        "WHERE tenant_id=? AND application_id=? AND completion_status IN ('scheduled','rescheduled')",
+        (tenant_id, application_id),
+    ).fetchall()
+    for sr in open_scheds:
+        c.execute(
+            "UPDATE placement_schedules SET completion_status='cancelled', cancellation_reason=?, updated_at=? "
+            "WHERE id=? AND tenant_id=?",
+            (reason, now, sr["id"], tenant_id),
+        )
+        c.execute(
+            "INSERT INTO schedule_history(tenant_id, schedule_id, event_type, previous_scheduled_at, new_scheduled_at, reason, actor_id, created_at) "
+            "VALUES (?, ?, 'cancelled', ?, ?, ?, ?, ?)",
+            (tenant_id, sr["id"], sr["scheduled_at"], sr["scheduled_at"], reason, actor_id, now),
+        )
+        log_event(
+            c, tenant_id, actor_id, "schedule.auto_cancelled",
+            {"schedule_id": sr["id"], "application_id": application_id},
+        )
+    return len(open_scheds)
+
+
+@app.post("/api/applications/{application_id}/decision")
+def app_decision(application_id: int, body: DecisionInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    now = utc_now()
+    with connection() as c:
+        application = c.execute(
+            "SELECT * FROM applications WHERE id=? AND tenant_id=?",
+            (application_id, u["tenant_id"]),
+        ).fetchone()
+        if not application:
+            raise HTTPException(404, "Application not found")
+        if application["status"] != "pending_officer_review":
+            raise HTTPException(409, "Already reviewed")
+        note_clean = body.note.strip()
+        note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
+        if body.decision == "approved":
+            snap = _parse_json_safe(application["rule_snapshot"], {})
+            snap_job = {
+                "required_skills": snap["required_skills"],
+                "min_cgpa": snap["cgpa_rule"],
+                "max_backlogs": snap["backlog_rule"],
+                "rule_version": snap["rule_version"],
+                "allowed_branches": snap.get("allowed_branches", []),
+                "allowed_graduation_years": snap.get("allowed_graduation_years", []),
+                "required_skill_levels": snap.get("required_skill_levels", {}),
+            }
+            st_row = c.execute(
+                "SELECT id FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+                (application["user_id"], u["tenant_id"]),
+            ).fetchone()
+            live_check = eligibility(c, u, application["user_id"], snap_job) if st_row else {"eligible": False, "reasons": ["Student inactive or erased"]}
+            if not live_check["eligible"]:
+                log_event(
+                    c,
+                    u["tenant_id"],
+                    u["id"],
+                    "application.approval_blocked_stale_eligibility",
+                    {"application_id": application_id, "reasons": live_check["reasons"]},
+                )
+                c.commit()
+                raise HTTPException(
+                    409,
+                    "Cannot approve application: student no longer satisfies snapshotted eligibility (skill expired or revoked)",
+                )
+        new_stage = "shortlisted" if body.decision == "approved" else "rejected"
+        c.execute(
+            "UPDATE applications SET status=?, pipeline_stage=?, reviewed_by=?, reviewed_at=?, reason=? WHERE id=? AND tenant_id=?",
+            (body.decision, new_stage, u["id"], now, note_clean, application_id, u["tenant_id"]),
+        )
+        _record_stage_transition(
+            c, u["tenant_id"], application_id, application["pipeline_stage"], new_stage,
+            u["id"], u["role"], note_clean, "", now,
+        )
+        if body.decision == "rejected":
+            _cancel_open_schedules_for_application(
+                c, u["tenant_id"], application_id, u["id"], "Application rejected by placement officer", now
+            )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "application.review",
+            {"application_id": application_id, "decision": body.decision, "pipeline_stage": new_stage, "note_sha256": note_sha256, "note_len": len(note_clean)},
+        )
+    return {"status": body.decision, "pipeline_stage": new_stage}
+
+
+@app.post("/api/applications/{application_id}/stage")
+def advance_application_stage(application_id: int, body: StageTransitionInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    now = utc_now()
+    with connection() as c:
+        application = c.execute(
+            "SELECT * FROM applications WHERE id=? AND tenant_id=?",
+            (application_id, u["tenant_id"]),
+        ).fetchone()
+        if not application:
+            raise HTTPException(404, "Application not found")
+        cur_stage = application["pipeline_stage"] or "application_submitted"
+        allowed = _PIPELINE_TRANSITIONS.get(cur_stage, set())
+        if body.to_stage not in allowed:
+            raise HTTPException(409, f"Invalid pipeline stage transition from '{cur_stage}' to '{body.to_stage}'")
+        if body.to_stage == "shortlisted" and cur_stage in ("application_submitted", "officer_screening"):
+            snap = _parse_json_safe(application["rule_snapshot"], {})
+            snap_job = {
+                "required_skills": snap["required_skills"],
+                "min_cgpa": snap["cgpa_rule"],
+                "max_backlogs": snap["backlog_rule"],
+                "rule_version": snap["rule_version"],
+                "allowed_branches": snap.get("allowed_branches", []),
+                "allowed_graduation_years": snap.get("allowed_graduation_years", []),
+                "required_skill_levels": snap.get("required_skill_levels", {}),
+            }
+            live_check = eligibility(c, u, application["user_id"], snap_job)
+            if not live_check["eligible"]:
+                raise HTTPException(409, "Cannot shortlist: student no longer satisfies snapshotted eligibility")
+
+        vis_note = body.student_visible_note.strip()
+        int_note = body.internal_note.strip()
+        new_status = application["status"]
+        if body.to_stage == "rejected":
+            new_status = "rejected"
+        elif application["status"] == "pending_officer_review" and body.to_stage in ("shortlisted", "assessment", "interview", "final_selection"):
+            new_status = "approved"
+        combined_internal = (
+            ((application["internal_notes"] or "") + f"\n[{now} · {body.to_stage}] {int_note}").strip()
+            if int_note
+            else (application["internal_notes"] or "")
+        )
+        c.execute(
+            "UPDATE applications SET status=?, pipeline_stage=?, reason=?, internal_notes=?, reviewed_by=?, reviewed_at=? "
+            "WHERE id=? AND tenant_id=?",
+            (new_status, body.to_stage, vis_note, combined_internal, u["id"], now, application_id, u["tenant_id"]),
+        )
+        _record_stage_transition(
+            c, u["tenant_id"], application_id, cur_stage, body.to_stage,
+            u["id"], u["role"], vis_note, int_note, now,
+        )
+        if body.to_stage == "rejected":
+            _cancel_open_schedules_for_application(
+                c, u["tenant_id"], application_id, u["id"], "Application rejected by placement officer", now
+            )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "application.stage_changed",
+            {
+                "application_id": application_id,
+                "from_stage": cur_stage,
+                "to_stage": body.to_stage,
+                "note_sha256": hashlib.sha256(vis_note.encode("utf-8")).hexdigest(),
+                "has_internal_note": bool(int_note),
+            },
+        )
+    return {
+        "application_id": application_id,
+        "from_stage": cur_stage,
+        "pipeline_stage": body.to_stage,
+        "status": new_status,
+    }
+
+
+@app.get("/api/applications/{application_id}/history")
+def application_history(application_id: int, u=Depends(principal)):
+    role_check(u, "student", "officer", "college_admin")
+    with connection() as c:
+        app_row = c.execute(
+            "SELECT id, user_id, pipeline_stage, status FROM applications WHERE id=? AND tenant_id=?",
+            (application_id, u["tenant_id"]),
+        ).fetchone()
+        if not app_row or (u["role"] == "student" and app_row["user_id"] != u["id"]):
+            raise HTTPException(404, "Application not found")
+        rows = c.execute(
+            "SELECT t.*, a.name AS actor_name FROM application_stage_transitions t "
+            "JOIN users a ON a.id=t.actor_id AND a.tenant_id=t.tenant_id "
+            "WHERE t.tenant_id=? AND t.application_id=? ORDER BY t.id ASC",
+            (u["tenant_id"], application_id),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = as_dict(r)
+            if u["role"] == "student":
+                d.pop("internal_note", None)
+            out.append(d)
+    return {"application_id": application_id, "pipeline_stage": app_row["pipeline_stage"], "transitions": out}
+
+
+@app.post("/api/applications/{application_id}/withdraw")
+def withdraw_application(application_id: int, u=Depends(principal)):
+    role_check(u, "student")
+    now = utc_now()
+    with connection() as c:
+        application = c.execute(
+            "SELECT id, status, pipeline_stage FROM applications WHERE id=? AND tenant_id=? AND user_id=?",
+            (application_id, u["tenant_id"], u["id"]),
+        ).fetchone()
+        if not application:
+            raise HTTPException(404, "Application not found")
+        if application["status"] != "pending_officer_review":
+            raise HTTPException(409, "Only pending applications can be withdrawn")
+        c.execute(
+            "UPDATE applications SET status='withdrawn', pipeline_stage='withdrawn', withdrawn_at=? WHERE id=? AND tenant_id=? AND user_id=?",
+            (now, application_id, u["tenant_id"], u["id"]),
+        )
+        _record_stage_transition(
+            c, u["tenant_id"], application_id, application["pipeline_stage"], "withdrawn",
+            u["id"], u["role"], "Application withdrawn by student.", "", now,
+        )
+        _cancel_open_schedules_for_application(
+            c, u["tenant_id"], application_id, u["id"], "Application withdrawn by student", now
+        )
+        log_event(c, u["tenant_id"], u["id"], "application.withdrawn", {"application_id": application_id})
+    return {"id": application_id, "status": "withdrawn", "pipeline_stage": "withdrawn", "withdrawn_at": now}
+
+
+# ---------- Interview & Assessment Coordination ----------
+
+@app.post("/api/applications/{application_id}/schedules", status_code=201)
+def create_schedule(application_id: int, body: ScheduleCreateInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    sched_at = _validate_iso_datetime(body.scheduled_at)
+    loc = _validate_location_or_link(body.location_or_link)
+    now = utc_now()
+    with connection() as c:
+        app_row = c.execute(
+            "SELECT id, user_id, job_id, pipeline_stage FROM applications WHERE id=? AND tenant_id=?",
+            (application_id, u["tenant_id"]),
+        ).fetchone()
+        if not app_row:
+            raise HTTPException(404, "Application not found")
+        if app_row["pipeline_stage"] in ("rejected", "withdrawn", "offer_declined"):
+            raise HTTPException(409, "Cannot schedule interviews or assessments on a closed application")
+        cur = c.execute(
+            """
+            INSERT INTO placement_schedules(
+                tenant_id, application_id, job_id, user_id, stage_type, scheduled_at,
+                location_or_link, officer_id, notification_status, completion_status,
+                notes, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'notified', 'scheduled', ?, ?, ?)
+            """,
+            (
+                u["tenant_id"], application_id, app_row["job_id"], app_row["user_id"],
+                body.stage_type, sched_at, loc, u["id"], body.notes.strip(), now, now,
+            ),
+        )
+        sid = cur.lastrowid
+        c.execute(
+            "INSERT INTO schedule_history(tenant_id, schedule_id, event_type, previous_scheduled_at, new_scheduled_at, reason, actor_id, created_at) "
+            "VALUES (?, ?, 'scheduled', NULL, ?, ?, ?, ?)",
+            (u["tenant_id"], sid, sched_at, body.notes.strip() or "Initial schedule created", u["id"], now),
+        )
+        log_event(c, u["tenant_id"], u["id"], "schedule.created", {"schedule_id": sid, "application_id": application_id, "stage_type": body.stage_type})
+    return {"id": sid, "application_id": application_id, "stage_type": body.stage_type, "scheduled_at": sched_at, "location_or_link": loc, "completion_status": "scheduled", "notification_status": "notified"}
+
+
+@app.patch("/api/schedules/{schedule_id}")
+def update_schedule(schedule_id: int, body: ScheduleUpdateInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    now = utc_now()
+    with connection() as c:
+        row = c.execute("SELECT * FROM placement_schedules WHERE id=? AND tenant_id=?", (schedule_id, u["tenant_id"])).fetchone()
+        if not row:
+            raise HTTPException(404, "Schedule not found")
+        if row["completion_status"] in ("completed", "cancelled"):
+            raise HTTPException(409, f"Cannot modify a '{row['completion_status']}' schedule")
+
+        reason_clean = body.reason.strip()
+        prev_at = row["scheduled_at"]
+        new_at = prev_at
+        new_loc = row["location_or_link"]
+        new_notif = row["notification_status"]
+        new_status = row["completion_status"]
+        new_resched = int(row["reschedule_count"] or 0)
+        cancel_reason = row["cancellation_reason"]
+
+        if body.action == "reschedule":
+            if not body.scheduled_at or len(reason_clean) < 6:
+                raise HTTPException(422, "Rescheduling requires scheduled_at and a reason of at least 6 characters")
+            new_at = _validate_iso_datetime(body.scheduled_at)
+            if body.location_or_link:
+                new_loc = _validate_location_or_link(body.location_or_link)
+            new_status = "rescheduled"
+            new_notif = "notified"
+            new_resched += 1
+            ev_type = "rescheduled"
+        elif body.action == "cancel":
+            if len(reason_clean) < 6:
+                raise HTTPException(422, "Cancellation requires a reason of at least 6 characters")
+            new_status = "cancelled"
+            cancel_reason = reason_clean
+            ev_type = "cancelled"
+        else:
+            new_status = "completed"
+            ev_type = "completed"
+
+        c.execute(
+            """
+            UPDATE placement_schedules
+            SET scheduled_at=?, location_or_link=?, notification_status=?, completion_status=?,
+                cancellation_reason=?, reschedule_count=?, updated_at=?
+            WHERE id=? AND tenant_id=?
+            """,
+            (new_at, new_loc, new_notif, new_status, cancel_reason, new_resched, now, schedule_id, u["tenant_id"]),
+        )
+        c.execute(
+            "INSERT INTO schedule_history(tenant_id, schedule_id, event_type, previous_scheduled_at, new_scheduled_at, reason, actor_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (u["tenant_id"], schedule_id, ev_type, prev_at, new_at, reason_clean or ev_type, u["id"], now),
+        )
+        log_event(c, u["tenant_id"], u["id"], "schedule.updated", {"schedule_id": schedule_id, "action": body.action, "completion_status": new_status})
+    return {"id": schedule_id, "completion_status": new_status, "scheduled_at": new_at, "reschedule_count": new_resched, "notification_status": new_notif}
+
+
+@app.post("/api/schedules/{schedule_id}/acknowledge")
+def acknowledge_schedule(schedule_id: int, u=Depends(principal)):
+    role_check(u, "student")
+    now = utc_now()
+    with connection() as c:
+        row = c.execute(
+            "SELECT * FROM placement_schedules WHERE id=? AND tenant_id=? AND user_id=?",
+            (schedule_id, u["tenant_id"], u["id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Schedule not found")
+        c.execute(
+            "UPDATE placement_schedules SET notification_status='acknowledged', updated_at=? WHERE id=? AND tenant_id=?",
+            (now, schedule_id, u["tenant_id"]),
+        )
+        c.execute(
+            "INSERT INTO schedule_history(tenant_id, schedule_id, event_type, previous_scheduled_at, new_scheduled_at, reason, actor_id, created_at) "
+            "VALUES (?, ?, 'acknowledged', ?, ?, 'Student acknowledged schedule', ?, ?)",
+            (u["tenant_id"], schedule_id, row["scheduled_at"], row["scheduled_at"], u["id"], now),
+        )
+        log_event(c, u["tenant_id"], u["id"], "schedule.acknowledged", {"schedule_id": schedule_id})
+    return {"id": schedule_id, "notification_status": "acknowledged"}
+
+
+@app.get("/api/schedules")
+def list_schedules(
+    application_id: int | None = None,
+    job_id: int | None = None,
+    completion_status: str = "",
+    u=Depends(principal),
+):
+    role_check(u, "student", "officer", "college_admin")
+    where = ["s.tenant_id=?"]
+    params: list = [u["tenant_id"]]
+    if u["role"] == "student":
+        where.append("s.user_id=?")
+        params.append(u["id"])
+    if application_id is not None:
+        where.append("s.application_id=?")
+        params.append(application_id)
+    if job_id is not None:
+        where.append("s.job_id=?")
+        params.append(job_id)
+    if completion_status.strip():
+        where.append("s.completion_status=?")
+        params.append(completion_status.strip().lower())
+    with connection() as c:
+        rows = [
+            as_dict(r)
+            for r in c.execute(
+                f"SELECT s.*, j.company, j.title AS job_title, st.name AS student_name, off.name AS officer_name "
+                f"FROM placement_schedules s "
+                f"JOIN jobs j ON j.id=s.job_id AND j.tenant_id=s.tenant_id "
+                f"JOIN users st ON st.id=s.user_id AND st.tenant_id=s.tenant_id "
+                f"JOIN users off ON off.id=s.officer_id AND off.tenant_id=s.tenant_id "
+                f"WHERE {' AND '.join(where)} ORDER BY s.scheduled_at ASC",
+                params,
+            )
+        ]
+        hist_map: dict[int, list[dict]] = {}
+        if rows:
+            sids = [r["id"] for r in rows]
+            ph = ",".join("?" for _ in sids)
+            for h in c.execute(
+                f"SELECT * FROM schedule_history WHERE tenant_id=? AND schedule_id IN ({ph}) ORDER BY id ASC",
+                [u["tenant_id"], *sids],
+            ):
+                hist_map.setdefault(h["schedule_id"], []).append(as_dict(h))
+        for r in rows:
+            r["history"] = hist_map.get(r["id"], [])
+    return {"schedules": rows}
+
+
+# ---------- Offer & Outcome Management ----------
+
+@app.post("/api/applications/{application_id}/offer", status_code=201)
+def issue_offer(application_id: int, body: OfferCreateInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    try:
+        iss_d = datetime.strptime(body.issue_date, "%Y-%m-%d").date()
+        dl_d = datetime.strptime(body.response_deadline, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(422, "Invalid issue_date or response_deadline")
+    if iss_d > dl_d:
+        raise HTTPException(422, "issue_date must be on or before response_deadline")
+    now = utc_now()
+    with connection() as c:
+        app_row = c.execute(
+            "SELECT a.*, j.opportunity_kind FROM applications a "
+            "JOIN jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id "
+            "WHERE a.id=? AND a.tenant_id=?",
+            (application_id, u["tenant_id"]),
+        ).fetchone()
+        if not app_row:
+            raise HTTPException(404, "Application not found")
+        if app_row["pipeline_stage"] not in ("shortlisted", "assessment", "interview", "final_selection"):
+            raise HTTPException(409, f"Cannot issue an offer from stage '{app_row['pipeline_stage']}'")
+        if c.execute("SELECT id FROM placement_offers WHERE tenant_id=? AND application_id=?", (u["tenant_id"], application_id)).fetchone():
+            raise HTTPException(409, "An offer already exists for this application")
+        opp_kind = app_row["opportunity_kind"] or "full_time"
+        cur = c.execute(
+            """
+            INSERT INTO placement_offers(
+                tenant_id, application_id, job_id, user_id, opportunity_kind,
+                offer_status, issue_date, response_deadline, compensation_summary,
+                outcome_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'issued', ?, ?, ?, 'pending_response', ?, ?)
+            """,
+            (
+                u["tenant_id"], application_id, app_row["job_id"], app_row["user_id"], opp_kind,
+                iss_d.isoformat(), dl_d.isoformat(), body.compensation_summary.strip(), now, now,
+            ),
+        )
+        oid = cur.lastrowid
+        c.execute(
+            "UPDATE applications SET pipeline_stage='offer_issued', status='approved', reviewed_by=?, reviewed_at=? WHERE id=? AND tenant_id=?",
+            (u["id"], now, application_id, u["tenant_id"]),
+        )
+        _record_stage_transition(
+            c, u["tenant_id"], application_id, app_row["pipeline_stage"], "offer_issued",
+            u["id"], u["role"], "Official offer issued; awaiting student response.", "", now,
+        )
+        c.execute(
+            "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
+            "VALUES (?, ?, 'offer_issued', NULL, 'issued', ?, ?, ?)",
+            (u["tenant_id"], oid, u["id"], f"Offer issued ({opp_kind}); deadline {dl_d.isoformat()}", now),
+        )
+        # Never store compensation_summary inside audit_events
+        log_event(
+            c, u["tenant_id"], u["id"], "offer.issued",
+            {"offer_id": oid, "application_id": application_id, "opportunity_kind": opp_kind, "response_deadline": dl_d.isoformat()},
+        )
+    return {
+        "id": oid,
+        "application_id": application_id,
+        "opportunity_kind": opp_kind,
+        "offer_status": "issued",
+        "outcome_status": "pending_response",
+        "pipeline_stage": "offer_issued",
+    }
+
+
+@app.post("/api/offers/{offer_id}/respond")
+def respond_to_offer(offer_id: int, body: OfferRespondInput, u=Depends(principal)):
+    role_check(u, "student")
+    now = utc_now()
+    with connection() as c:
+        offer = c.execute(
+            "SELECT * FROM placement_offers WHERE id=? AND tenant_id=? AND user_id=?",
+            (offer_id, u["tenant_id"], u["id"]),
+        ).fetchone()
+        if not offer:
+            raise HTTPException(404, "Offer not found")
+        if offer["offer_status"] != "issued":
+            raise HTTPException(409, f"Cannot respond to an offer in status '{offer['offer_status']}'")
+        if body.decision == "accept":
+            # M5-DEF-04: Reject acceptance after the configured response deadline.
+            today_utc = datetime.now(timezone.utc).date().isoformat()
+            if offer["response_deadline"] and today_utc > offer["response_deadline"]:
+                raise HTTPException(409, "Offer response deadline has passed")
+            dup = c.execute(
+                "SELECT id FROM placement_offers WHERE tenant_id=? AND user_id=? AND opportunity_kind=? AND outcome_status='confirmed_placed'",
+                (u["tenant_id"], u["id"], offer["opportunity_kind"]),
+            ).fetchone()
+            if dup:
+                raise HTTPException(409, f"A confirmed '{offer['opportunity_kind']}' placement outcome already exists")
+            new_offer_st = "accepted"
+            new_outcome_st = "pending_officer_verification"
+            new_stage = "offer_accepted"
+            audit_ev = "student_accepted"
+        else:
+            new_offer_st = "declined"
+            new_outcome_st = "declined"
+            new_stage = "offer_declined"
+            audit_ev = "student_declined"
+        note_clean = body.note.strip()
+        c.execute(
+            """
+            UPDATE placement_offers
+            SET offer_status=?, outcome_status=?, student_responded_at=?, student_response_note=?, updated_at=?
+            WHERE id=? AND tenant_id=? AND user_id=?
+            """,
+            (new_offer_st, new_outcome_st, now, note_clean, now, offer_id, u["tenant_id"], u["id"]),
+        )
+        c.execute(
+            "UPDATE applications SET pipeline_stage=? WHERE id=? AND tenant_id=?",
+            (new_stage, offer["application_id"], u["tenant_id"]),
+        )
+        _record_stage_transition(
+            c, u["tenant_id"], offer["application_id"], "offer_issued", new_stage,
+            u["id"], u["role"], f"Student {new_offer_st} offer.", "", now,
+        )
+        c.execute(
+            "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
+            "VALUES (?, ?, ?, 'issued', ?, ?, ?, ?)",
+            (u["tenant_id"], offer_id, audit_ev, new_offer_st, u["id"], note_clean or audit_ev, now),
+        )
+        log_event(c, u["tenant_id"], u["id"], "offer.student_responded", {"offer_id": offer_id, "decision": body.decision})
+    return {"id": offer_id, "offer_status": new_offer_st, "outcome_status": new_outcome_st, "pipeline_stage": new_stage}
+
+
+@app.post("/api/offers/{offer_id}/verify-outcome")
+def verify_offer_outcome(offer_id: int, body: OfferVerifyOutcomeInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    now = utc_now()
+    with connection() as c:
+        offer = c.execute("SELECT * FROM placement_offers WHERE id=? AND tenant_id=?", (offer_id, u["tenant_id"])).fetchone()
+        if not offer:
+            raise HTTPException(404, "Offer not found")
+        if offer["offer_status"] != "accepted" or offer["outcome_status"] != "pending_officer_verification":
+            raise HTTPException(409, "Only accepted offers pending officer verification can be confirmed")
+        dup = c.execute(
+            "SELECT id FROM placement_offers WHERE tenant_id=? AND user_id=? AND opportunity_kind=? AND outcome_status='confirmed_placed' AND id<>?",
+            (u["tenant_id"], offer["user_id"], offer["opportunity_kind"], offer_id),
+        ).fetchone()
+        if dup:
+            raise HTTPException(409, f"Duplicate confirmed '{offer['opportunity_kind']}' placement outcome is prohibited")
+        c.execute(
+            """
+            UPDATE placement_offers
+            SET outcome_status='confirmed_placed', officer_verified_by=?, officer_verified_at=?, updated_at=?
+            WHERE id=? AND tenant_id=?
+            """,
+            (u["id"], now, now, offer_id, u["tenant_id"]),
+        )
+        c.execute(
+            "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
+            "VALUES (?, ?, 'officer_verified_outcome', 'pending_officer_verification', 'confirmed_placed', ?, ?, ?)",
+            (u["tenant_id"], offer_id, u["id"], body.note.strip(), now),
+        )
+        log_event(
+            c, u["tenant_id"], u["id"], "offer.outcome_verified",
+            {"offer_id": offer_id, "opportunity_kind": offer["opportunity_kind"], "outcome_status": "confirmed_placed"},
+        )
+    return {"id": offer_id, "outcome_status": "confirmed_placed", "officer_verified_by": u["id"], "officer_verified_at": now}
+
+
+@app.post("/api/offers/{offer_id}/correct")
+def correct_offer(offer_id: int, body: OfferCorrectionInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    now = utc_now()
+    reason_clean = body.reason.strip()
+    reason_sha256 = hashlib.sha256(reason_clean.encode("utf-8")).hexdigest()
+    with connection() as c:
+        offer = c.execute("SELECT * FROM placement_offers WHERE id=? AND tenant_id=?", (offer_id, u["tenant_id"])).fetchone()
+        if not offer:
+            raise HTTPException(404, "Offer not found")
+        if offer["offer_status"] in ("withdrawn_by_officer", "superseded"):
+            raise HTTPException(409, f"Offer is already in corrected state '{offer['offer_status']}'")
+        prev_st = offer["offer_status"]
+        c.execute(
+            "UPDATE placement_offers SET offer_status=?, outcome_status='cancelled', correction_reason=?, updated_at=? "
+            "WHERE id=? AND tenant_id=?",
+            (body.new_offer_status, reason_clean, now, offer_id, u["tenant_id"]),
+        )
+        c.execute(
+            "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
+            "VALUES (?, ?, 'officer_corrected', ?, ?, ?, ?, ?)",
+            (u["tenant_id"], offer_id, prev_st, body.new_offer_status, u["id"], reason_clean, now),
+        )
+        # M5-DEF-04: Keep application pipeline state synchronized when an officer withdraws an offer.
+        if body.new_offer_status == "withdrawn_by_officer":
+            app_row = c.execute(
+                "SELECT pipeline_stage FROM applications WHERE id=? AND tenant_id=?",
+                (offer["application_id"], u["tenant_id"]),
+            ).fetchone()
+            if app_row and app_row["pipeline_stage"] not in ("rejected", "withdrawn"):
+                c.execute(
+                    "UPDATE applications SET status='rejected', pipeline_stage='rejected', reviewed_by=?, reviewed_at=? "
+                    "WHERE id=? AND tenant_id=?",
+                    (u["id"], now, offer["application_id"], u["tenant_id"]),
+                )
+                _record_stage_transition(
+                    c, u["tenant_id"], offer["application_id"], app_row["pipeline_stage"], "rejected",
+                    u["id"], u["role"], "Offer withdrawn by placement officer.", "", now,
+                )
+        log_event(
+            c, u["tenant_id"], u["id"], "offer.corrected",
+            {"offer_id": offer_id, "previous_status": prev_st, "new_offer_status": body.new_offer_status, "reason_sha256": reason_sha256},
+        )
+    return {"id": offer_id, "offer_status": body.new_offer_status, "outcome_status": "cancelled"}
+
+
+@app.get("/api/offers")
+def list_offers(u=Depends(principal)):
+    role_check(u, "student", "officer", "college_admin")
+    where = ["o.tenant_id=?"]
+    params: list = [u["tenant_id"]]
+    if u["role"] == "student":
+        where.append("o.user_id=?")
+        params.append(u["id"])
+    with connection() as c:
+        rows = [
+            as_dict(r)
+            for r in c.execute(
+                f"SELECT o.*, j.company, j.title AS job_title, st.name AS student_name "
+                f"FROM placement_offers o "
+                f"JOIN jobs j ON j.id=o.job_id AND j.tenant_id=o.tenant_id "
+                f"JOIN users st ON st.id=o.user_id AND st.tenant_id=o.tenant_id "
+                f"WHERE {' AND '.join(where)} ORDER BY o.id DESC",
+                params,
+            )
+        ]
+        aud_map: dict[int, list[dict]] = {}
+        if rows:
+            oids = [r["id"] for r in rows]
+            ph = ",".join("?" for _ in oids)
+            for a in c.execute(
+                f"SELECT * FROM offer_outcomes_audit WHERE tenant_id=? AND offer_id IN ({ph}) ORDER BY id ASC",
+                [u["tenant_id"], *oids],
+            ):
+                aud_map.setdefault(a["offer_id"], []).append(as_dict(a))
+        for r in rows:
+            r["audit_history"] = aud_map.get(r["id"], [])
+    return {"offers": rows}
+
+
+@app.get("/api/officer/operations")
+def officer_operations_dashboard(u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    today_utc = datetime.now(timezone.utc).date().isoformat()
+    with connection() as c:
+        active_drives = c.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE tenant_id=? AND state IN ('upcoming','open')",
+            (u["tenant_id"],),
+        ).fetchone()["n"]
+        upcoming_deadlines = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT id, company, title, state, date_text, application_close_date "
+                "FROM jobs WHERE tenant_id=? AND state IN ('upcoming','open') AND date_text >= ? "
+                "ORDER BY COALESCE(application_close_date, date_text) ASC LIMIT 6",
+                (u["tenant_id"], today_utc),
+            )
+        ]
+        stage_counts = {st: 0 for st in _PIPELINE_STAGES}
+        app_rows = c.execute(
+            "SELECT a.id, a.user_id, a.status, a.pipeline_stage, a.rule_snapshot, "
+            "us.is_active, us.erased_at "
+            "FROM applications a JOIN users us ON us.id=a.user_id AND us.tenant_id=a.tenant_id "
+            "WHERE a.tenant_id=?",
+            (u["tenant_id"],),
+        ).fetchall()
+        drift_count = 0
+        awaiting_action = 0
+        for r in app_rows:
+            st = r["pipeline_stage"] or "application_submitted"
+            stage_counts[st] = stage_counts.get(st, 0) + 1
+            if st in ("application_submitted", "officer_screening"):
+                awaiting_action += 1
+            # M5-DEF-05: Check live eligibility drift across all active pre-outcome stages.
+            if r["status"] not in ("rejected", "withdrawn") and st not in ("offer_accepted", "offer_declined", "rejected", "withdrawn"):
+                snap = _parse_json_safe(r["rule_snapshot"], {})
+                snap_job = {
+                    "required_skills": snap.get("required_skills", []),
+                    "min_cgpa": snap.get("cgpa_rule", 0),
+                    "max_backlogs": snap.get("backlog_rule", 0),
+                    "rule_version": snap.get("rule_version", 1),
+                    "allowed_branches": snap.get("allowed_branches", []),
+                    "allowed_graduation_years": snap.get("allowed_graduation_years", []),
+                    "required_skill_levels": snap.get("required_skill_levels", {}),
+                }
+                if r["is_active"] and r["erased_at"] is None:
+                    if not eligibility(c, u, r["user_id"], snap_job)["eligible"]:
+                        drift_count += 1
+                else:
+                    drift_count += 1
+
+        schedules_coord = c.execute(
+            "SELECT COUNT(*) AS n FROM placement_schedules WHERE tenant_id=? AND completion_status IN ('scheduled','rescheduled')",
+            (u["tenant_id"],),
+        ).fetchone()["n"]
+        offers_awaiting_resp = c.execute(
+            "SELECT COUNT(*) AS n FROM placement_offers WHERE tenant_id=? AND offer_status='issued'",
+            (u["tenant_id"],),
+        ).fetchone()["n"]
+        offers_pending_ver = c.execute(
+            "SELECT COUNT(*) AS n FROM placement_offers WHERE tenant_id=? AND outcome_status='pending_officer_verification'",
+            (u["tenant_id"],),
+        ).fetchone()["n"]
+        confirmed_ft = c.execute(
+            "SELECT COUNT(*) AS n FROM placement_offers WHERE tenant_id=? AND outcome_status='confirmed_placed' AND opportunity_kind='full_time'",
+            (u["tenant_id"],),
+        ).fetchone()["n"]
+        confirmed_int = c.execute(
+            "SELECT COUNT(*) AS n FROM placement_offers WHERE tenant_id=? AND outcome_status='confirmed_placed' AND opportunity_kind='internship'",
+            (u["tenant_id"],),
+        ).fetchone()["n"]
+        unverified_acad = c.execute(
+            "SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL AND academic_verified=0",
+            (u["tenant_id"],),
+        ).fetchone()["n"]
+        open_appeals = c.execute(
+            "SELECT COUNT(*) AS n FROM appeals WHERE tenant_id=? AND state='open'",
+            (u["tenant_id"],),
+        ).fetchone()["n"]
+
+    return {
+        "active_drives": active_drives,
+        "upcoming_deadlines": upcoming_deadlines,
+        "stage_counts": stage_counts,
+        "students_awaiting_action": awaiting_action,
+        "open_appeals": open_appeals,
+        "schedules_requiring_coordination": schedules_coord,
+        "offers_awaiting_response": offers_awaiting_resp,
+        "offers_pending_verification": offers_pending_ver,
+        "confirmed_outcomes": {
+            "total": confirmed_ft + confirmed_int,
+            "full_time": confirmed_ft,
+            "internship": confirmed_int,
+        },
+        "eligibility_drift_count": drift_count,
+        "unverified_academics_count": unverified_acad,
+    }
+
+
+@app.get("/api/me/placement-dashboard")
+def my_placement_dashboard(u=Depends(principal)):
+    role_check(u, "student")
+    with connection() as c:
+        apps_raw = c.execute(
+            "SELECT a.*, j.company, j.title, j.state AS job_state, j.opportunity_kind, j.rule_version AS current_rule_version "
+            "FROM applications a JOIN jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id "
+            "WHERE a.tenant_id=? AND a.user_id=? ORDER BY a.id DESC",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+        apps_out = []
+        for r in apps_raw:
+            d = _strip_private_app_fields(as_dict(r), "student")
+            d["rule_snapshot"] = _parse_json_safe(d.get("rule_snapshot"), {})
+            d["student_competency_snapshot"] = _parse_json_safe(d.get("student_competency_snapshot"), {})
+            live_job = get_job(c, u, r["job_id"])
+            live_e = eligibility(c, u, u["id"], live_job)
+            d["current_eligibility"] = live_e
+            d["drift_detected"] = (d["rule_snapshot"].get("eligible") is True) and (not live_e["eligible"])
+            hist_rows = c.execute(
+                "SELECT id, from_stage, to_stage, actor_role, student_visible_note, created_at "
+                "FROM application_stage_transitions WHERE tenant_id=? AND application_id=? ORDER BY id ASC",
+                (u["tenant_id"], r["id"]),
+            ).fetchall()
+            d["stage_history"] = [as_dict(hr) for hr in hist_rows]
+            apps_out.append(d)
+
+        scheds = list_schedules(u=u)["schedules"]
+        offers = list_offers(u=u)["offers"]
+        timeline = my_placement_timeline(u=u)["events"]
+
+    return {
+        "applications": apps_out,
+        "schedules": scheds,
+        "offers": offers,
+        "timeline": timeline,
+    }
+
+
+@app.get("/api/appeals")
+def appeals(u=Depends(principal)):
+    role_check(u, "officer", "college_admin", "student")
+    with connection() as c:
+        q = (
+            "SELECT a.*, j.company, j.title AS job_title, us.name AS student_name "
+            "FROM appeals a "
+            "JOIN jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id "
+            "JOIN users us ON us.id=a.user_id AND us.tenant_id=a.tenant_id "
+            "WHERE a.tenant_id=?"
+        )
+        params: list = [u["tenant_id"]]
+        if u["role"] == "student":
+            q += " AND a.user_id=?"
+            params.append(u["id"])
+        q += " ORDER BY a.id DESC"
+        return [as_dict(r) for r in c.execute(q, params)]
+
+
+@app.post("/api/appeals/{appeal_id}/decision")
+def appeal_decision(appeal_id: int, body: AppealDecisionInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    with connection() as c:
+        ap = c.execute("SELECT * FROM appeals WHERE id=? AND tenant_id=?", (appeal_id, u["tenant_id"])).fetchone()
+        if not ap:
+            raise HTTPException(404, "Appeal not found")
+        if ap["state"] != "open":
+            raise HTTPException(409, "Appeal already reviewed")
+        note_clean = body.note.strip()
+        note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
+        c.execute(
+            "UPDATE appeals SET state=?, reviewed_by=?, reviewed_at=?, review_note=? WHERE id=? AND tenant_id=?",
+            (body.state, u["id"], utc_now(), note_clean, appeal_id, u["tenant_id"]),
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "appeal.review",
+            {"appeal_id": appeal_id, "decision": body.state, "note_sha256": note_sha256, "note_len": len(note_clean)},
+        )
+    return {
+        "status": body.state,
+        "notice": "Appeal handling does not automatically override eligibility or approve an application",
+    }
+
+
+# ---------- Recruiter ----------
+
+@app.get("/api/recruiter/candidates")
+def candidates(
+    skill: str = "",
+    branch: str = "",
+    graduation_year: int | None = None,
+    u=Depends(principal),
+):
+    role_check(u, "recruiter")
+    req_skills = [s.strip().casefold() for s in skill.split(",") if s.strip()]
+    br_filter = branch.strip().casefold()
+    with connection() as c:
+        out = []
+        for r in c.execute(
+            "SELECT id, name, branch FROM users "
+            "WHERE tenant_id=? AND role='student' AND share_with_recruiters=1 AND is_active=1 AND erased_at IS NULL "
+            "ORDER BY name",
+            (u["tenant_id"],),
+        ):
+            if br_filter and br_filter not in (r["branch"] or "").casefold():
+                continue
+            details = _get_student_profile_details(c, r["id"], u["tenant_id"])
+            if graduation_year is not None and details["graduation_year"] != graduation_year:
+                continue
+            skills, evidences = get_profile(c, r["id"], u["tenant_id"])
+            ev_by_id = {e["id"]: e for e in evidences}
+            verified = []
+            for s in skills:
+                if s["state"] != "verified":
+                    continue
+                methods = sorted({
+                    ev_by_id[eid]["verification_method"]
+                    for eid in s["evidence_ids"]
+                    if eid in ev_by_id and ev_by_id[eid]["status"] == "verified" and ev_by_id[eid]["verification_method"]
+                })
+                verified.append({
+                "name": s["name"],
+                "state": "verified",
+                "expires_at": s["expires_at"],
+                "verification_methods": methods,
+                "evidence_count": len([
+                    eid for eid in s["evidence_ids"]
+                    if eid in ev_by_id and ev_by_id[eid]["status"] == "verified"
+                ]),
+            })
+            verified_names = {s["name"].strip().casefold() for s in verified}
+            if req_skills and not all(rs in verified_names for rs in req_skills):
+                continue
+            out.append(
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "branch": r["branch"],
+                    "graduation_year": details["graduation_year"],
+                    "headline": details["headline"],
+                    "portfolio_url": details["portfolio_url"],
+                    "verified_skills": verified,
+                    "why_matched": "Only independently reviewed, unexpired skills are presented; no inferred ranking.",
+                }
+            )
+    return out
+
+
+@app.get("/api/recruiter/candidates/{student_id}")
+def candidate_dossier(student_id: int, u=Depends(principal)):
+    role_check(u, "recruiter")
+    with connection() as c:
+        r = c.execute(
+            "SELECT id, name, branch FROM users "
+            "WHERE id=? AND tenant_id=? AND role='student' AND share_with_recruiters=1 AND is_active=1 AND erased_at IS NULL",
+            (student_id, u["tenant_id"]),
+        ).fetchone()
+        if not r:
+            raise HTTPException(404, "Candidate not found")
+        details = _get_student_profile_details(c, r["id"], u["tenant_id"])
+        skills, evidences = get_profile(c, r["id"], u["tenant_id"])
+        ev_by_id = {e["id"]: e for e in evidences}
+        verified = []
+        for s in skills:
+            if s["state"] != "verified":
+                continue
+            methods = sorted({
+                ev_by_id[eid]["verification_method"]
+                for eid in s["evidence_ids"]
+                if eid in ev_by_id and ev_by_id[eid]["status"] == "verified" and ev_by_id[eid]["verification_method"]
+            })
+            verified.append({
+                "name": s["name"],
+                "state": "verified",
+                "expires_at": s["expires_at"],
+                "verification_methods": methods,
+                "evidence_count": len([eid for eid in s["evidence_ids"] if eid in ev_by_id and ev_by_id[eid]["status"] == "verified"]),
+            })
+    return {
+        "id": r["id"],
+        "name": r["name"],
+        "branch": r["branch"],
+        "graduation_year": details["graduation_year"],
+        "headline": details["headline"],
+        "bio": details["bio"],
+        "portfolio_url": details["portfolio_url"],
+        "target_roles": details["target_roles"],
+        "verified_skills": verified,
+        "disclaimer": "Consent-gated verified profile only. Private academic metrics (CGPA/backlogs), email, unverified claims, and expired skills are excluded.",
+    }
+
+
+# ---------- College Admin User Provisioning ----------
+
+@app.get("/api/college/users")
+def list_college_users(u=Depends(principal)):
+    role_check(u, "college_admin")
+    with connection() as c:
+        rows = c.execute(
+            "SELECT id, tenant_id, name, email, role, branch, cgpa, backlogs, academic_verified, academic_verified_at, is_active, created_at, erased_at "
+            "FROM users WHERE tenant_id=? ORDER BY role, name",
+            (u["tenant_id"],),
+        ).fetchall()
+    return [as_dict(r) for r in rows]
+
+
+@app.post("/api/college/users", status_code=201)
+def provision_college_user(body: ProvisionUserInput, u=Depends(principal)):
+    role_check(u, "college_admin")
+    email = body.email.strip().lower()
+    if not _EMAIL_RE.match(email):
+        raise HTTPException(422, "Invalid email address")
+    pw_errors = validate_password_strength(body.password)
+    if pw_errors:
+        raise HTTPException(422, " ".join(pw_errors))
+    now = utc_now()
+    if body.role == "student":
+        cgpa_val = body.cgpa
+        backlogs_val = body.backlogs
+        acad_ver = 1 if (body.academic_verified is True or (body.academic_verified is None and cgpa_val is not None and backlogs_val is not None)) else 0
+        acad_ver_by = u["id"] if acad_ver else None
+        acad_ver_at = now if acad_ver else None
+    else:
+        cgpa_val = 0
+        backlogs_val = 0
+        acad_ver = 0
+        acad_ver_by = None
+        acad_ver_at = None
+    with connection() as c:
+        if c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone():
+            raise HTTPException(409, "An account with this email already exists")
+        cur = c.execute(
+            """
+            INSERT INTO users(
+                tenant_id, name, email, password_hash, role, branch, cgpa, backlogs,
+                academic_verified, academic_verified_by, academic_verified_at,
+                github_consent, share_with_recruiters, is_active, created_at, updated_at, password_changed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)
+            """,
+            (
+                u["tenant_id"],
+                body.name.strip(),
+                email,
+                pw_hash(body.password),
+                body.role,
+                body.branch.strip(),
+                cgpa_val,
+                backlogs_val,
+                acad_ver,
+                acad_ver_by,
+                acad_ver_at,
+                now,
+                now,
+                now,
+            ),
+        )
+        log_event(c, u["tenant_id"], u["id"], "college.user_provisioned", {"new_user_id": cur.lastrowid, "role": body.role, "academic_verified": bool(acad_ver)})
+    return {"id": cur.lastrowid, "email": email, "role": body.role, "tenant_id": u["tenant_id"], "academic_verified": bool(acad_ver)}
+
+
+@app.post("/api/college/students/{student_id}/verify-academics")
+def verify_student_academics(student_id: int, body: VerifyAcademicsInput, u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    now = utc_now()
+    note_clean = body.note.strip()
+    note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
+    with connection() as c:
+        target = c.execute(
+            "SELECT id, name FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+            (student_id, u["tenant_id"]),
+        ).fetchone()
+        if not target:
+            raise HTTPException(404, "Student not found")
+        c.execute(
+            """
+            UPDATE users
+            SET branch=?, cgpa=?, backlogs=?, academic_verified=1,
+                academic_verified_by=?, academic_verified_at=?, updated_at=?
+            WHERE id=? AND tenant_id=?
+            """,
+            (body.branch.strip(), body.cgpa, body.backlogs, u["id"], now, now, student_id, u["tenant_id"]),
+        )
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "student.academics_verified",
+            {
+                "student_id": student_id,
+                "cgpa": body.cgpa,
+                "backlogs": body.backlogs,
+                "note_sha256": note_sha256,
+                "note_len": len(note_clean),
+            },
+        )
+        eligibility_updates = _recalculate_for_student(
+            c,
+            u["tenant_id"],
+            student_id,
+            u["id"],
+            trigger_event="academics_verified",
+            trigger_ref_id=student_id,
+            record_unchanged=True,
+        )
+    return {
+        "id": student_id,
+        "name": target["name"],
+        "branch": body.branch.strip(),
+        "cgpa": body.cgpa,
+        "backlogs": body.backlogs,
+        "academic_verified": True,
+        "academic_verified_by": u["id"],
+        "academic_verified_at": now,
+        "eligibility_updates": eligibility_updates,
+    }
+
+
+@app.get("/api/officer/applications/overview")
+def officer_applications_overview(
+    job_id: int | None = None,
+    status: str = "",
+    u=Depends(principal),
+):
+    role_check(u, "officer", "college_admin")
+    status_f = status.strip().lower()
+    with connection() as c:
+        drives = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT id, company, title, state, rule_version FROM jobs WHERE tenant_id=? ORDER BY date_text",
+                (u["tenant_id"],),
+            )
+        ]
+
+        all_app_rows = c.execute(
+            "SELECT a.*, j.company, j.title, j.state AS job_state, j.rule_version AS current_rule_version, "
+            "us.name AS student_name, us.academic_verified, us.is_active AS student_active, us.erased_at AS student_erased_at "
+            "FROM applications a "
+            "JOIN jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id "
+            "JOIN users us ON us.id=a.user_id AND us.tenant_id=a.tenant_id "
+            "WHERE a.tenant_id=? ORDER BY a.id DESC",
+            (u["tenant_id"],),
+        ).fetchall()
+
+        summary = {
+            "pending_applications": 0,
+            "approved_applications": 0,
+            "rejected_applications": 0,
+            "withdrawn_applications": 0,
+            "open_appeals": 0,
+            "unverified_students": 0,
+        }
+        apps_out = []
+        for r in all_app_rows:
+            st = r["status"]
+            if st == "pending_officer_review":
+                summary["pending_applications"] += 1
+            elif st == "approved":
+                summary["approved_applications"] += 1
+            elif st == "rejected":
+                summary["rejected_applications"] += 1
+            elif st == "withdrawn":
+                summary["withdrawn_applications"] += 1
+
+            if job_id is not None and r["job_id"] != job_id:
+                continue
+            if status_f and st != status_f:
+                continue
+
+            snap = _parse_json_safe(r["rule_snapshot"], {})
+            snap_job = {
+                "required_skills": snap.get("required_skills", []),
+                "min_cgpa": snap.get("cgpa_rule", 0),
+                "max_backlogs": snap.get("backlog_rule", 0),
+                "rule_version": snap.get("rule_version", 1),
+                "allowed_branches": snap.get("allowed_branches", []),
+                "allowed_graduation_years": snap.get("allowed_graduation_years", []),
+                "required_skill_levels": snap.get("required_skill_levels", {}),
+            }
+            if r["student_active"] and r["student_erased_at"] is None:
+                live = eligibility(c, u, r["user_id"], snap_job)
+                live_eligible = live["eligible"]
+                live_status = live["status"]
+                drift_reasons = live["reasons"]
+            else:
+                live_eligible = False
+                live_status = "ineligible"
+                drift_reasons = ["Student account inactive or erased"]
+
+            scheds_for_app = [
+                as_dict(sr)
+                for sr in c.execute(
+                    "SELECT * FROM placement_schedules WHERE tenant_id=? AND application_id=? ORDER BY scheduled_at ASC",
+                    (u["tenant_id"], r["id"]),
+                )
+            ]
+            offer_row = c.execute(
+                "SELECT * FROM placement_offers WHERE tenant_id=? AND application_id=?",
+                (u["tenant_id"], r["id"]),
+            ).fetchone()
+            stage_hist_rows = [
+                as_dict(hr)
+                for hr in c.execute(
+                    "SELECT t.*, a2.name AS actor_name FROM application_stage_transitions t "
+                    "JOIN users a2 ON a2.id=t.actor_id AND a2.tenant_id=t.tenant_id "
+                    "WHERE t.tenant_id=? AND t.application_id=? ORDER BY t.id ASC",
+                    (u["tenant_id"], r["id"]),
+                )
+            ]
+
+            apps_out.append({
+                "id": r["id"],
+                "user_id": r["user_id"],
+                "student_name": r["student_name"],
+                "job_id": r["job_id"],
+                "company": r["company"],
+                "title": r["title"],
+                "job_state": r["job_state"],
+                "status": st,
+                "pipeline_stage": r["pipeline_stage"] or "application_submitted",
+                "internal_notes": r["internal_notes"] or "",
+                "reason": r["reason"],
+                "applied_at": r["applied_at"],
+                "snapshot_immutable_at": r["snapshot_immutable_at"],
+                "withdrawn_at": r["withdrawn_at"],
+                "reviewed_at": r["reviewed_at"],
+                "rule_snapshot": snap,
+                "student_competency_snapshot": _parse_json_safe(r["student_competency_snapshot"], {}),
+                "snapshot_rule_version": snap.get("rule_version", 1),
+                "current_rule_version": r["current_rule_version"],
+                "academic_verified": bool(r["academic_verified"]),
+                "live_eligible": live_eligible,
+                "live_status": live_status,
+                "eligibility_drift": (
+                    st not in ("rejected", "withdrawn")
+                    and (r["pipeline_stage"] or "application_submitted") not in ("offer_accepted", "offer_declined", "rejected", "withdrawn")
+                    and (not live_eligible)
+                ),
+                "drift_reasons": drift_reasons if not live_eligible else [],
+                "schedules": scheds_for_app,
+                "offer": as_dict(offer_row) if offer_row else None,
+                "stage_history": stage_hist_rows,
+            })
+
+        appeal_rows = c.execute(
+            "SELECT a.*, j.company, j.title AS job_title, j.state AS job_state, "
+            "us.name AS student_name, us.academic_verified "
+            "FROM appeals a "
+            "JOIN jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id "
+            "JOIN users us ON us.id=a.user_id AND us.tenant_id=a.tenant_id "
+            "WHERE a.tenant_id=? ORDER BY a.id DESC",
+            (u["tenant_id"],),
+        ).fetchall()
+        appeals_out = []
+        for a in appeal_rows:
+            if a["state"] == "open":
+                summary["open_appeals"] += 1
+            if job_id is not None and a["job_id"] != job_id:
+                continue
+            d = as_dict(a)
+            d["academic_verified"] = bool(a["academic_verified"])
+            appeals_out.append(d)
+
+        unverified_rows = c.execute(
+            "SELECT id, name, email, branch, cgpa, backlogs, created_at "
+            "FROM users WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL AND academic_verified=0 "
+            "ORDER BY created_at DESC",
+            (u["tenant_id"],),
+        ).fetchall()
+        summary["unverified_students"] = len(unverified_rows)
+
+    return {
+        "summary": summary,
+        "drives": drives,
+        "applications": apps_out,
+        "appeals": appeals_out,
+        "unverified_students": [as_dict(r) for r in unverified_rows],
+    }
+
+
+@app.patch("/api/college/users/{user_id}")
+def update_college_user(user_id: int, body: UpdateCollegeUserInput, u=Depends(principal)):
+    role_check(u, "college_admin")
+    now = utc_now()
+    with connection() as c:
+        target = c.execute(
+            "SELECT * FROM users WHERE id=? AND tenant_id=?",
+            (user_id, u["tenant_id"]),
+        ).fetchone()
+        if not target or target["role"] == "platform_admin":
+            raise HTTPException(404, "User not found")
+        new_active = int(body.is_active) if body.is_active is not None else target["is_active"]
+        new_branch = body.branch.strip() if body.branch is not None else target["branch"]
+        new_cgpa = body.cgpa if (body.cgpa is not None and target["role"] == "student") else target["cgpa"]
+        new_backlogs = body.backlogs if (body.backlogs is not None and target["role"] == "student") else target["backlogs"]
+        acad_ver = target["academic_verified"]
+        acad_ver_by = target["academic_verified_by"]
+        acad_ver_at = target["academic_verified_at"]
+        if (
+            target["role"] == "student"
+            and (body.cgpa is not None or body.backlogs is not None)
+            and new_cgpa is not None
+            and new_backlogs is not None
+        ):
+            acad_ver = 1
+            acad_ver_by = u["id"]
+            acad_ver_at = now
+        c.execute(
+            "UPDATE users SET is_active=?, branch=?, cgpa=?, backlogs=?, academic_verified=?, academic_verified_by=?, academic_verified_at=?, updated_at=? "
+            "WHERE id=? AND tenant_id=?",
+            (new_active, new_branch, new_cgpa, new_backlogs, acad_ver, acad_ver_by, acad_ver_at, now, user_id, u["tenant_id"]),
+        )
+        if body.is_active is False:
+            c.execute("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now, user_id))
+        log_event(
+            c,
+            u["tenant_id"],
+            u["id"],
+            "college.user_updated",
+            {"target_user_id": user_id, "is_active": bool(new_active), "academic_verified": bool(acad_ver)},
+        )
+    return {
+        "id": user_id,
+        "is_active": bool(new_active),
+        "branch": new_branch,
+        "cgpa": new_cgpa,
+        "backlogs": new_backlogs,
+        "academic_verified": bool(acad_ver),
+    }
+
+
+# ---------- Analytics & Audit ----------
+
+@app.get("/api/analytics")
+def analytics(u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    with connection() as c:
+        all_students = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT id, name, branch FROM users WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+                (u["tenant_id"],),
+            )
+        ]
+        coverage: dict[str, dict[str, object]] = {}
+        verified_count = 0
+        for st in all_students:
+            s, _ = get_profile(c, st["id"], u["tenant_id"])
+            for x in s:
+                k = x["name"].strip().casefold()
+                item = coverage.setdefault(k, {"skill": x["name"], "claimed_ids": set(), "verified_ids": set()})
+                item["claimed_ids"].add(st["id"])
+                if x["state"] == "verified":
+                    item["verified_ids"].add(st["id"])
+                    verified_count += 1
+        applications_count = c.execute(
+            "SELECT COUNT(*) AS n FROM applications WHERE tenant_id=?", (u["tenant_id"],)
+        ).fetchone()["n"]
+        approvals = c.execute(
+            "SELECT COUNT(*) AS n FROM applications WHERE tenant_id=? AND status='approved'",
+            (u["tenant_id"],),
+        ).fetchone()["n"]
+        return {
+            "students": len(all_students),
+            "evidence_verified": verified_count,
+            "applications": applications_count,
+            "approved_applications": approvals,
+            "skill_coverage": [
+                {
+                    "skill": v["skill"],
+                    "claimed_or_evidenced": len(v["claimed_ids"]),
+                    "verified": len(v["verified_ids"]),
+                }
+                for _, v in sorted(coverage.items())
+            ],
+            "limitations": [
+                "No job market feed",
+                "No predictive placement model",
+                "No autonomous AI agent inference active",
+                "No demographic fairness inference without representative data",
+            ],
+        }
+
+
+@app.get("/api/market/skill-demand")
+def college_skill_demand(u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    with connection() as c:
+        jobs_list = [get_job(c, u, j["id"]) for j in c.execute("SELECT id FROM jobs WHERE tenant_id=?", (u["tenant_id"],))]
+        students_list = [
+            r["id"]
+            for r in c.execute(
+                "SELECT id FROM users WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+                (u["tenant_id"],),
+            )
+        ]
+        demand: dict[str, dict] = {}
+        for j in jobs_list:
+            for skill in j["required_skills"]:
+                k = skill.strip().casefold()
+                demand.setdefault(k, {"skill": skill, "drives": 0, "verified_ids": set()})["drives"] += 1
+        for sid in students_list:
+            skills, _ = get_profile(c, sid, u["tenant_id"])
+            for s in skills:
+                k = s["name"].strip().casefold()
+                if s["state"] == "verified" and k in demand:
+                    demand[k]["verified_ids"].add(sid)
+    return {
+        "source": "Current college drive requirements only; not live labour-market demand",
+        "students": len(students_list),
+        "drives": len(jobs_list),
+        "items": sorted(
+            [
+                {"skill": v["skill"], "drives": v["drives"], "verified_students": len(v["verified_ids"])}
+                for v in demand.values()
+            ],
+            key=lambda x: (-x["drives"], x["skill"]),
+        ),
+    }
+
+
+@app.get("/api/audit/verify")
+def audit_verify(u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    with connection() as c:
+        return _verify_tenant_audit(c, u["tenant_id"])
+
+
+@app.get("/api/audit")
+def audit(u=Depends(principal)):
+    role_check(u, "officer", "college_admin")
+    with connection() as c:
+        return [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT id, actor_id, action, payload, created_at, prev_digest, digest "
+                "FROM audit_events WHERE tenant_id=? ORDER BY id DESC LIMIT 40",
+                (u["tenant_id"],),
+            )
+        ]
+
+
+# ---------- Platform Admin (NO student PII) ----------
+
+@app.get("/api/admin/tenants")
+def admin_list_tenants(u=Depends(principal)):
+    role_check(u, "platform_admin")
+    with connection() as c:
+        rows = c.execute(
+            "SELECT id, name, slug, status, created_at FROM tenants ORDER BY id ASC"
+        ).fetchall()
+    return [as_dict(r) for r in rows]
+
+
+@app.post("/api/admin/tenants", status_code=201)
+def admin_create_tenant(body: CreateTenantInput, u=Depends(principal)):
+    role_check(u, "platform_admin")
+    slug = body.slug.strip().lower()
+    if not _SLUG_RE.match(slug):
+        raise HTTPException(422, "Slug must be 3-50 lowercase alphanumeric characters or hyphens")
+    now = utc_now()
+    with connection() as c:
+        if c.execute("SELECT id FROM tenants WHERE slug=?", (slug,)).fetchone():
+            raise HTTPException(409, "Tenant slug already exists")
+        cur = c.execute(
+            "INSERT INTO tenants(name, slug, status, created_at) VALUES (?, ?, 'active', ?)",
+            (body.name.strip(), slug, now),
+        )
+        log_platform_event(c, u["id"], "platform.tenant_created", {"new_tenant_id": cur.lastrowid, "slug": slug})
+    return {"id": cur.lastrowid, "name": body.name.strip(), "slug": slug, "status": "active", "created_at": now}
+
+
+@app.patch("/api/admin/tenants/{tenant_id}")
+def admin_update_tenant(tenant_id: int, body: UpdateTenantInput, u=Depends(principal)):
+    role_check(u, "platform_admin")
+    with connection() as c:
+        t = c.execute("SELECT id, name, slug, status FROM tenants WHERE id=?", (tenant_id,)).fetchone()
+        if not t:
+            raise HTTPException(404, "Tenant not found")
+        c.execute("UPDATE tenants SET status=? WHERE id=?", (body.status, tenant_id))
+        log_platform_event(c, u["id"], "platform.tenant_status_changed", {"tenant_id": tenant_id, "status": body.status})
+    return {"id": tenant_id, "name": t["name"], "slug": t["slug"], "status": body.status}
+
+
+@app.get("/api/admin/audit")
+def admin_audit(u=Depends(principal)):
+    role_check(u, "platform_admin")
+    with connection() as c:
+        return [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT id, actor_id, action, payload, created_at, prev_digest, digest "
+                "FROM platform_audit_events ORDER BY id DESC LIMIT 40"
+            )
+        ]
+
+
+@app.get("/api/admin/audit/verify")
+def admin_audit_verify(u=Depends(principal)):
+    role_check(u, "platform_admin")
+    with connection() as c:
+        return verify_platform_audit(c)
+
+
+@app.get("/api/admin/overview")
+def admin_overview(u=Depends(principal)):
+    role_check(u, "platform_admin")
+    with connection() as c:
+        tenants = c.execute("SELECT id, name, slug, status FROM tenants ORDER BY id ASC").fetchall()
+        summaries = []
+        for t in tenants:
+            tid = t["id"]
+            user_count = c.execute("SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND is_active=1", (tid,)).fetchone()["n"]
+            student_count = c.execute("SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND role='student' AND is_active=1", (tid,)).fetchone()["n"]
+            drive_count = c.execute("SELECT COUNT(*) AS n FROM jobs WHERE tenant_id=?", (tid,)).fetchone()["n"]
+            ev_count = c.execute("SELECT COUNT(*) AS n FROM evidence WHERE tenant_id=?", (tid,)).fetchone()["n"]
+            audit_check = _verify_tenant_audit(c, tid)
+            summaries.append(
+                {
+                    "tenant_id": tid,
+                    "name": t["name"],
+                    "slug": t["slug"],
+                    "status": t["status"],
+                    "active_users": user_count,
+                    "active_students": student_count,
+                    "drives": drive_count,
+                    "evidence_items": ev_count,
+                    "audit_integrity": audit_check["integrity"],
+                    "audit_events": audit_check["events_checked"],
+                }
+            )
+    return {
+        "tenants": summaries,
+        "pii_exposed": False,
+        "ai_agents_enabled": False,
+    }
+
+
+@app.post("/api/admin/retention/run")
+def admin_run_retention(body: RetentionRunInput, u=Depends(principal)):
+    role_check(u, "platform_admin")
+    now = utc_now()
+    with connection() as c:
+        count = c.execute(
+            "SELECT COUNT(*) AS n FROM sessions WHERE (revoked_at IS NOT NULL) OR (expires_at <= ?)",
+            (now,),
+        ).fetchone()["n"]
+        deleted = 0
+        if not body.dry_run:
+            cur = c.execute(
+                "DELETE FROM sessions WHERE (revoked_at IS NOT NULL) OR (expires_at <= ?)",
+                (now,),
+            )
+            deleted = cur.rowcount
+            log_platform_event(c, u["id"], "platform.retention_run", {"deleted_sessions": deleted})
+    return {"dry_run": body.dry_run, "eligible_expired_sessions": count, "deleted_sessions": deleted}
+
+
+# ---------- Mock Practice & Human Review ----------
+
+def mock_questions(uid: int):
+    rng = random.Random(f"practice-{uid}")
+    out = []
+    for i in range(30):
+        x = rng.randint(12, 65)
+        y = rng.randint(3, 15)
+        if i % 3 == 0:
+            right = x + y
+            prompt = f"What is {x} + {y}?"
+            topic = "Arithmetic"
+        elif i % 3 == 1:
+            right = x * y
+            prompt = f"What is {x} × {y}?"
+            topic = "Arithmetic"
+        else:
+            right = x + 2 * y
+            prompt = f"Complete the sequence: {x}, {x+y}, {x+2*y}, ..."
+            topic = "Sequences"
+        choices = [right, right + y, right - y, right + 2 * y]
+        rng.shuffle(choices)
+        out.append({"id": f"a{i+1}", "question": prompt, "choices": [str(n) for n in choices], "correct": str(right), "topic": topic})
+    out.extend(
+        [
+            {"id": "c1", "question": "Which SQL clause is used to group rows before an aggregate COUNT?", "choices": ["GROUP BY", "ORDER BY", "LIMIT", "DISTINCT"], "correct": "GROUP BY", "topic": "SQL"},
+            {"id": "c2", "question": "Which HTTP method is conventionally used to replace a resource at a known URI?", "choices": ["POST", "GET", "PUT", "TRACE"], "correct": "PUT", "topic": "REST APIs"},
+        ]
+    )
+    return out
+
+
+@app.get("/api/mock/questions")
 def quiz(u=Depends(principal)):
-    role_check(u,'student')
-    return {'rounds':['Aptitude (30 × 1)','Coding reasoning (2 × 10)','Interview reflection (unscored)'],
-            'questions':[{k:v for k,v in q.items() if k!='correct'} for q in mock_questions(u['id'])],
-            'note':'Coding round is a knowledge-check placeholder, not executable code evaluation; interview is self-reflection, not AI grading.'}
+    role_check(u, "student")
+    return {
+        "rounds": ["Aptitude (30 × 1)", "Coding reasoning (2 × 10)", "Interview reflection (unscored)"],
+        "questions": [{k: v for k, v in q.items() if k != "correct"} for q in mock_questions(u["id"])],
+        "note": "Coding round is a knowledge-check placeholder, not executable code evaluation; interview is self-reflection, not AI grading.",
+    }
 
-@app.post('/api/mock/submit')
-def grade_mock(body:MockInput,u=Depends(principal)):
-    role_check(u,'student')
-    questions=mock_questions(u['id'])
-    correct=[q for q in questions if body.answers.get(q['id'])==q['correct']]
-    apt=sum(q['id'].startswith('a') for q in correct)
-    code=10*sum(q['id'].startswith('c') for q in correct)
-    weak=sorted({q['topic'] for q in questions if body.answers.get(q['id'])!=q['correct']})
+
+@app.post("/api/mock/submit")
+def grade_mock(body: MockInput, u=Depends(principal)):
+    role_check(u, "student")
+    questions = mock_questions(u["id"])
+    correct = [q for q in questions if body.answers.get(q["id"]) == q["correct"]]
+    apt = sum(q["id"].startswith("a") for q in correct)
+    code = 10 * sum(q["id"].startswith("c") for q in correct)
+    weak = sorted({q["topic"] for q in questions if body.answers.get(q["id"]) != q["correct"]})
     with connection() as c:
-        cur=c.execute('INSERT INTO mocks(tenant_id,user_id,role,aptitude_score,coding_score,interview_status,weak_topics,created_at) VALUES (?,?,?,?,?,?,?,?)',
-             (u['tenant_id'],u['id'],body.role,apt,code,'self-reflection submitted; requires human review',json.dumps(weak),utc_now()))
-        log_event(c,u['tenant_id'],u['id'],'mock.completed',{'mock_id':cur.lastrowid,'aptitude':apt,'coding':code})
-    return {'id':cur.lastrowid,'aptitude_score':apt,'aptitude_max':30,'coding_score':code,'coding_max':20,
-            'interview_status':'Awaiting human evaluation','weak_topics':weak,'learning_recommendations':[TASKS.get(k,[f'Practice {k}']) for k in weak],
-            'disclaimer':'Practice result only. Not an independently verified professional competency.'}
+        cur = c.execute(
+            "INSERT INTO mocks(tenant_id, user_id, role, aptitude_score, coding_score, interview_status, weak_topics, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'self-reflection submitted; requires human review', ?, ?)",
+            (u["tenant_id"], u["id"], body.role.strip(), apt, code, json.dumps(weak), utc_now()),
+        )
+        log_event(c, u["tenant_id"], u["id"], "mock.completed", {"mock_id": cur.lastrowid, "aptitude": apt, "coding": code})
+    return {
+        "id": cur.lastrowid,
+        "aptitude_score": apt,
+        "aptitude_max": 30,
+        "coding_score": code,
+        "coding_max": 20,
+        "interview_status": "Awaiting human evaluation",
+        "weak_topics": weak,
+        "learning_recommendations": [TASKS.get(k, [f"Practice {k}"]) for k in weak],
+        "disclaimer": "Practice result only. Not an independently verified professional competency.",
+    }
 
-@app.get('/api/mock/history')
+
+@app.get("/api/mock/history")
 def mock_history(u=Depends(principal)):
-    role_check(u,'student')
+    role_check(u, "student")
     with connection() as c:
-        return [{**as_dict(r),'weak_topics':json.loads(r['weak_topics'])} for r in c.execute('SELECT * FROM mocks WHERE tenant_id=? AND user_id=? ORDER BY id DESC LIMIT 10',(u['tenant_id'],u['id']))]
+        rows = c.execute(
+            "SELECT m.*, mr.feedback AS reviewer_feedback, mr.readiness_rating, mr.reviewed_at "
+            "FROM mocks m LEFT JOIN mock_reviews mr ON mr.mock_id = m.id AND mr.tenant_id = m.tenant_id "
+            "WHERE m.tenant_id=? AND m.user_id=? ORDER BY m.id DESC LIMIT 10",
+            (u["tenant_id"], u["id"]),
+        ).fetchall()
+    return [{**as_dict(r), "weak_topics": json.loads(r["weak_topics"])} for r in rows]
+
+
+@app.get("/api/mocks/pending-reviews")
+def pending_mock_reviews(u=Depends(principal)):
+    role_check(u, "reviewer", "officer", "college_admin")
+    with connection() as c:
+        rows = c.execute(
+            "SELECT m.id, m.user_id, us.name AS student_name, m.role, m.aptitude_score, m.coding_score, "
+            "m.interview_status, m.weak_topics, m.created_at "
+            "FROM mocks m "
+            "JOIN users us ON us.id = m.user_id AND us.tenant_id = m.tenant_id "
+            "LEFT JOIN mock_reviews mr ON mr.mock_id = m.id "
+            "WHERE m.tenant_id=? AND mr.id IS NULL ORDER BY m.id ASC",
+            (u["tenant_id"],),
+        ).fetchall()
+    return [{**as_dict(r), "weak_topics": json.loads(r["weak_topics"])} for r in rows]
+
+
+@app.post("/api/mocks/{mock_id}/review")
+def review_mock(mock_id: int, body: MockReviewInput, u=Depends(principal)):
+    role_check(u, "reviewer", "officer", "college_admin")
+    now = utc_now()
+    with connection() as c:
+        m = c.execute(
+            "SELECT id, user_id FROM mocks WHERE id=? AND tenant_id=?",
+            (mock_id, u["tenant_id"]),
+        ).fetchone()
+        if not m:
+            raise HTTPException(404, "Mock attempt not found")
+        if m["user_id"] == u["id"]:
+            raise HTTPException(403, "Self-review is prohibited")
+        existing = c.execute("SELECT id FROM mock_reviews WHERE mock_id=?", (mock_id,)).fetchone()
+        if existing:
+            raise HTTPException(409, "Mock attempt already reviewed")
+        c.execute(
+            "INSERT INTO mock_reviews(tenant_id, mock_id, reviewer_id, feedback, readiness_rating, reviewed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (u["tenant_id"], mock_id, u["id"], body.feedback.strip(), body.readiness_rating, now),
+        )
+        c.execute(
+            "UPDATE mocks SET interview_status='human_reviewed_practice' WHERE id=? AND tenant_id=?",
+            (mock_id, u["tenant_id"]),
+        )
+        log_event(c, u["tenant_id"], u["id"], "mock.reviewed", {"mock_id": mock_id, "readiness_rating": body.readiness_rating})
+    return {
+        "mock_id": mock_id,
+        "interview_status": "human_reviewed_practice",
+        "readiness_rating": body.readiness_rating,
+        "disclaimer": "Practice feedback only. Does not verify any professional skill.",
+    }

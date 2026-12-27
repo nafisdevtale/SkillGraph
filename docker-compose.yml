@@ -1,0 +1,59 @@
+services:
+  skillgraph:
+    build: .
+    container_name: skillgraph-api
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      SKILLGRAPH_ENV: production
+      SKILLGRAPH_SIGNING_KEY: "${SKILLGRAPH_SIGNING_KEY:?Set SKILLGRAPH_SIGNING_KEY (>=32 chars)}"
+      SKILLGRAPH_ENABLE_DEMO: "false"
+      SKILLGRAPH_SEED_DEMO: "false"
+      SKILLGRAPH_COOKIE_SECURE: "${SKILLGRAPH_COOKIE_SECURE:-true}"
+      SKILLGRAPH_EXPOSE_DOCS: "false"
+      SKILLGRAPH_ALLOW_SELF_REGISTRATION: "false"
+      SKILLGRAPH_ALLOWED_ORIGINS: "${SKILLGRAPH_ALLOWED_ORIGINS:-}"
+      SKILLGRAPH_DB: /data/skillgraph.db
+      SKILLGRAPH_UPLOAD_DIR: /data/uploads
+    volumes:
+      - skillgraph_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Optional PostgreSQL service aligned with CI (enable via: docker compose --profile postgres up)
+  # No host port is published by default to prevent accidental external exposure.
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: skillgraph
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db/postgres/001_schema_rls.sql:/docker-entrypoint-initdb.d/001_schema_rls.sql:ro
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d skillgraph"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  skillgraph_data:
+  pg_data:

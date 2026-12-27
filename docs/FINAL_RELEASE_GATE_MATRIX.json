@@ -1,0 +1,395 @@
+{
+  "schema_version": "1.0.0",
+  "milestone": "M9",
+  "repository": "https://github.com/nafisdevtale/SkillGraph.git",
+  "base_commit": "be117ca",
+  "author": "Nafis Devtale",
+  "postgres_supported_baseline": "PostgreSQL 16 (postgres:16-alpine validated at 16.16; DDL schema-compatible with PostgreSQL 15+)",
+  "programme_locks": {
+    "ai_features_enabled": false,
+    "ai_agents_enabled": false,
+    "a7_status": "MANDATORILY_DISABLED",
+    "iv09_to_iv12": "LOCKED",
+    "phase_v": "LOCKED",
+    "ui10": "FAIL_CLOSED",
+    "conf14": "OPEN_DECISION",
+    "competency_level_equivalence": "UNRESOLVED_FAIL_CLOSED",
+    "patent_ip": "NO_GO_DEFERRED"
+  },
+  "checks": [
+    {
+      "check_id": "CHK-PYTEST-SUITE",
+      "check_name": "Full deterministic pytest suite (Milestones 1-9)",
+      "scope": "local_application",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:52:00Z",
+      "command_or_workflow": "PYTHONPATH=.venv/lib/python3.14/site-packages python3 -m pytest tests -v --tb=short",
+      "result": "83 tests collected and passed across 10 test modules (test_workflows 14 + test_production_readiness 24 + M1 7 + M2 7 + M3 6 + M4 4 + M5 7 + M6 3 + M7 5 + M8 3 + M9 3); 0 failures.",
+      "evidence_location": "tests/",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": true,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-SQLITE-INTEGRITY",
+      "check_name": "SQLite schema migrations 001-007, checksum parity, integrity & FK check",
+      "scope": "local_database",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:52:00Z",
+      "command_or_workflow": "python3 scripts/migrate.py status && python3 scripts/verify_local_rc.py",
+      "result": "Versions [1..7] applied, pending=[], checksum_mismatches=[], PRAGMA integrity_check=['ok'], foreign_key_errors=0, tables=25, triggers=53, explicit_indexes=31.",
+      "evidence_location": "scripts/verify_local_rc.py",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": true,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-SQLITE-BACKUPS",
+      "check_name": "WAL-safe persistent SQLite backups and restore round-trip verification",
+      "scope": "local_database",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:48:38Z",
+      "command_or_workflow": "scripts/backup_restore.py restore --backup backups/skillgraph-20261227T201924Z.db --target /tmp/m9_restore_check.db --overwrite && python3 scripts/verify_local_rc.py",
+      "result": "5/5 snapshots verified ok=true, meta_sha256_match=true; live restore drill returned integrity_check=['ok'], foreign_key_errors=0 across all 25 tables.",
+      "evidence_location": "backups/",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": true,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-JS-SYNTAX",
+      "check_name": "Frontend JavaScript syntax, browser script syntax & static accessibility check",
+      "scope": "local_frontend",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:52:00Z",
+      "command_or_workflow": "node --check web/app.js && node --check scripts/verify_browser_e2e.mjs && python3 scripts/verify_local_rc.py",
+      "result": "Both JS files syntax-clean (exit 0); 93 FastAPI routes; 0 unlabeled controls, 0 empty buttons, 0 inline handlers, 0 browser token storage.",
+      "evidence_location": "web/app.js",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": true,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-LOCAL-SECURITY-STATIC",
+      "check_name": "Production config fail-closed validation, CI integrity, compose config & secret scan",
+      "scope": "local_security",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:52:00Z",
+      "command_or_workflow": "python3 scripts/verify_local_rc.py && pytest tests/test_milestone9_final_assurance.py",
+      "result": "validate_production_config fail-closed confirmed; docker compose config --quiet OK; SHA-pinned CI workflow with non-skip release-gate confirmed; 0 secret hits.",
+      "evidence_location": "scripts/verify_local_rc.py",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": true,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-SBOM-PARITY",
+      "check_name": "CycloneDX 1.5 SBOM vs requirements.lock & venv parity and license check",
+      "scope": "supply_chain_offline",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:52:00Z",
+      "command_or_workflow": "PYTHONPATH=.venv/lib/python3.14/site-packages python3 scripts/generate_sbom.py --check",
+      "result": "22/22 components match across .venv, requirements.lock, and sbom/cyclonedx-sbom.json; 0 GPL/AGPL/SSPL; 0 external AI SDKs.",
+      "evidence_location": "sbom/cyclonedx-sbom.json",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": true,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-PROGRAMME-LOCKS",
+      "check_name": "Mandatory non-AI, phase locks, UI-10 fail-closed, CONF-14 & IP locks preserved",
+      "scope": "programme_governance",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:52:00Z",
+      "command_or_workflow": "python3 scripts/evaluate_release_gate.py --evidence docs/FINAL_RELEASE_GATE_MATRIX.json",
+      "result": "All 9 immutable programme lock assertions verified intact.",
+      "evidence_location": "docs/FINAL_RELEASE_GATE_MATRIX.json",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": true,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-PIP-AUDIT-CVE",
+      "check_name": "Online CVE vulnerability scan via pip-audit against requirements.lock",
+      "scope": "supply_chain_online",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:50:19Z",
+      "command_or_workflow": "docker run --rm -v \"$PWD/requirements.lock:/tmp/requirements.lock:ro\" python:3.14-slim sh -c \"python -m venv /tmp/pv && /tmp/pv/bin/pip install --no-cache-dir -q pip-audit && /tmp/pv/bin/pip-audit -r /tmp/requirements.lock\"",
+      "result": "Reproduced cleanly in M9: No known vulnerabilities found (exit 0).",
+      "evidence_location": "docs/MILESTONE9_FINAL_ASSURANCE_REPORT.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-DOCKER-BUILD-RUNTIME",
+      "check_name": "Docker image build, non-root uid=10001, read-only FS, cap_drop=ALL, health, 403 register & stop",
+      "scope": "container_runtime",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:50:19Z",
+      "command_or_workflow": "docker build -q -t skillgraph:m9-verify . && hardened runtime checks (read-only, cap_drop=ALL, no-new-privileges)",
+      "result": "Image sha256:350c7bb2... built; uid=10001(skillgraph); /api/health/ready 200 (schema_version=7); POST /api/auth/register valid payload returned 403 (register_403_ok); clean cleanup.",
+      "evidence_location": "docs/MILESTONE9_FINAL_ASSURANCE_REPORT.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-BROWSER-E2E",
+      "check_name": "Real Google Chrome 159 CDP E2E journeys (Student, Officer, Recruiter privacy, error & storage)",
+      "scope": "browser_e2e",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:49:47Z",
+      "command_or_workflow": "node scripts/verify_browser_e2e.mjs",
+      "result": "Reproduced cleanly in M9: Student, Officer & Recruiter privacy flows PASS; 0 console/page/5xx errors; localStorage=0/sessionStorage=0; Invalid login toast announced.",
+      "evidence_location": "scripts/verify_browser_e2e.mjs",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-BROWSER-A11Y-AUTO",
+      "check_name": "Real Chrome DOM & computed-style WCAG 2.2 AA automated audit (1440x900 & 390x844)",
+      "scope": "accessibility_automated",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:49:47Z",
+      "command_or_workflow": "node scripts/verify_browser_e2e.mjs",
+      "result": "Reproduced cleanly in M9: 12 rendered views (desktop + mobile), 0 unlabeled controls, 0 targets <24px, 0 overflow px, 0 computed contrast issues, skip-link transition PASS.",
+      "evidence_location": "docs/MILESTONE9_FINAL_ASSURANCE_REPORT.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": true,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-PG-RLS-LIVE",
+      "check_name": "Live PostgreSQL 16.16 DDL execution, two-tenant skillgraph_app RLS isolation & immutability",
+      "scope": "database_postgres_rls",
+      "status": "PASS",
+      "executed_at": "2026-12-27T20:49:43Z",
+      "command_or_workflow": "docker run postgres:16-alpine + psql -f db/postgres/001_schema_rls.sql + psql -f scripts/verify_postgres_rls.sql",
+      "result": "Reproduced cleanly in M9 on PostgreSQL 16.16 matching aligned docker-compose.yml & ci.yml: SKILLGRAPH_PG_RLS_VERIFY_OK, clean ROLLBACK, compose_config_ok=true.",
+      "evidence_location": "scripts/verify_postgres_rls.sql",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-MANUAL-AT-WCAG",
+      "check_name": "Manual screen-reader / assistive-technology WCAG 2.2 AA review (VoiceOver/NVDA)",
+      "scope": "accessibility_manual",
+      "status": "PENDING_EXTERNAL_REVIEW",
+      "executed_at": null,
+      "command_or_workflow": "HO-09 / docs/FINAL_HANDOVER_CHECKLIST.md",
+      "result": "Automated Chrome DOM/contrast scan cannot establish human assistive-technology conformance.",
+      "evidence_location": "docs/FINAL_HANDOVER_CHECKLIST.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-INSTITUTIONAL-AUTH",
+      "check_name": "Written institutional pilot authorization & faculty reviewer allocation",
+      "scope": "governance_institutional",
+      "status": "PENDING_DECISION",
+      "executed_at": null,
+      "command_or_workflow": "HO-01 manual sign-off",
+      "result": "Awaiting signed partner college Principal / TPO authorization.",
+      "evidence_location": "docs/FINAL_HANDOVER_CHECKLIST.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-DPDP-LEGAL-GUARDIAN",
+      "check_name": "DPDP compliance, <18 verifiable parental consent, log retention/grievance & legal counsel sign-off",
+      "scope": "governance_legal",
+      "status": "PENDING_DECISION",
+      "executed_at": null,
+      "command_or_workflow": "HO-02, HO-03, HO-06 legal & guardian sign-off",
+      "result": "Legal privacy notice, verifiable parental consent for <18 learners, certifi MPL-2.0 check, repo LICENSE, retention & Form XIV pending.",
+      "evidence_location": "docs/FINAL_HANDOVER_CHECKLIST.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-CONF14-RUBRIC-DECISION",
+      "check_name": "CONF-14 canonical resolution & approved competency-level rubric equivalence contract",
+      "scope": "governance_programme",
+      "status": "PENDING_DECISION",
+      "executed_at": null,
+      "command_or_workflow": "HO-04 & HO-05 authorized programme/academic decision",
+      "result": "CONF-14 remains OPEN_DECISION; non-verified skill levels fail closed (unknown_pending_verification).",
+      "evidence_location": "docs/FINAL_HANDOVER_CHECKLIST.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-HOSTING-TLS-BACKUP-IR",
+      "check_name": "Institutional VM/subdomain, TLS, off-host encrypted backup SLA, NIC/NPL NTP & CERT-In 6h IR",
+      "scope": "infrastructure_operations",
+      "status": "BLOCKED",
+      "executed_at": null,
+      "command_or_workflow": "HO-07 & HO-08 target infrastructure & IR handover",
+      "result": "Blocked on target institutional infrastructure provisioning, DNS/TLS, off-host encrypted backup test, NTP sync, and IR owner.",
+      "evidence_location": "docs/FINAL_HANDOVER_CHECKLIST.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-INDEPENDENT-PENTEST",
+      "check_name": "Independent external security assessment & penetration test",
+      "scope": "security_external",
+      "status": "PENDING_EXTERNAL_REVIEW",
+      "executed_at": null,
+      "command_or_workflow": "HO-10 qualified independent security reviewer engagement",
+      "result": "Not yet executed by an independent third-party security reviewer.",
+      "evidence_location": "docs/FINAL_HANDOVER_CHECKLIST.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": true,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-AUDIT-ANCHORING",
+      "check_name": "External cryptographic audit-log anchoring decision and verification",
+      "scope": "security_architecture",
+      "status": "PENDING_DECISION",
+      "executed_at": null,
+      "command_or_workflow": "HO-11 governance architecture decision",
+      "result": "Internal triggers detect SQL tampering only; off-host immutable digest anchoring pending.",
+      "evidence_location": "docs/FINAL_HANDOVER_CHECKLIST.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": false,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-OPS-MONITORING-DR",
+      "check_name": "Multi-instance shared rate-limiter/object storage & full production monitoring/DR verification",
+      "scope": "infrastructure_production",
+      "status": "BLOCKED",
+      "executed_at": null,
+      "command_or_workflow": "Production hosting architecture & staging disaster-recovery drill",
+      "result": "SQLite single-writer/in-memory rate limiter unsuitable for multi-worker horizontal scaling without PG driver + shared store cutover.",
+      "evidence_location": "docs/FINAL_PRODUCTION_READINESS_REGISTER.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": false,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-IP-TRADEMARK-CLEARANCE",
+      "check_name": "Patent/IP filing decision & IP India trademark clearance (SG-PATENT-06, SG-IP-41/42)",
+      "scope": "legal_ip",
+      "status": "PENDING_DECISION",
+      "executed_at": null,
+      "command_or_workflow": "HO-12 legal & IP counsel review",
+      "result": "SG-PATENT-06 remains NO-GO / DEFERRED; SG-IP-41/42 NOT READY; 0 filings cleared; Classes 9/41/42 search unrun.",
+      "evidence_location": "docs/FINAL_HANDOVER_CHECKLIST.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": false,
+        "public_production": true
+      }
+    },
+    {
+      "check_id": "CHK-PUBLIC-PROD-AUTH",
+      "check_name": "Formal public production launch sign-off",
+      "scope": "governance_release",
+      "status": "PENDING_DECISION",
+      "executed_at": null,
+      "command_or_workflow": "Formal executive & governance sign-off after all prerequisites pass",
+      "result": "No authorization granted.",
+      "evidence_location": "docs/FINAL_HANDOVER_CHECKLIST.md",
+      "independently_reviewed": false,
+      "blocks_scopes": {
+        "local_synthetic_dev": false,
+        "local_synthetic_rc": false,
+        "institutional_pilot": false,
+        "public_production": true
+      }
+    }
+  ]
+}
