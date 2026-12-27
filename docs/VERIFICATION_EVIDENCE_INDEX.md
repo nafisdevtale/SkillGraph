@@ -1,6 +1,7 @@
 # SkillGraph — Verification Evidence Index
 
-- **Milestone 7 Baseline Snapshot (Sections 1–3 hashes below):** `2026-12-28` (`be117ca` + Milestone 1–7 pack; `.github/workflows/ci.yml` and gate tooling/matrices were subsequently updated in Milestones 8–9 through commit `254ed49` and the current uncommitted working tree — use [`FINAL_RELEASE_GATE_MATRIX.json`](./FINAL_RELEASE_GATE_MATRIX.json) for authoritative current gate status).
+- **Milestone 7 Baseline Snapshot (Sections 1–3 hashes below):** `2026-12-28` (`be117ca` + Milestone 1–7 pack; `.github/workflows/ci.yml`, `scripts/generate_sbom.py`, `scripts/verify_local_rc.py`, gate matrices, and M8–M9 tests were subsequently updated through published `HEAD` `cb52efbb8919e22dbb5906d0a16d694f52fd3ce8`, passing all `6/6` jobs of GitHub Actions Run #6 [`52176695660`](https://github.com/nafisdevtale/SkillGraph/actions/runs/52176695660) — use [`FINAL_RELEASE_GATE_MATRIX.json`](./FINAL_RELEASE_GATE_MATRIX.json) for authoritative current gate status).
+- **CI vs Maintainer-Local Reconciliation:** In Run #6 (`52176695660`), `scripts/generate_sbom.py --check` passed under `environment_mode="active_python_env"` (`22` packages matching `requirements.lock` and `sbom/`), and CI executed `scripts/verify_local_rc.py --skip-backups --skip-live-db` (`PASS`, skipping gitignored `backups/` and local live DB because clean CI checkouts do not contain `backups/`, while Section 3 below records the five persistent maintainer SQLite backups and job `postgres-rls-verify` exercises live PostgreSQL 16 RLS).
 
 ---
 

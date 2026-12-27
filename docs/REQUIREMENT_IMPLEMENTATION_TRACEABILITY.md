@@ -1,6 +1,6 @@
 # SkillGraph — Requirement to Implementation Traceability Matrix
 
-- **Baseline:** `be117ca` -> `30a3d475d3f6dd05ef1ea2c0b72a57b02ba934d8` -> `9349da42d61f00fadbab0fc1de57f01f9de92d43` -> `254ed49fde1e4183e0fc118a9274f3c7ae89ad9e` + uncommitted CI/documentation alignment set (`app/`, `web/`, `db/postgres/001_schema_rls.sql`, `tests/`)
+- **Baseline:** `be117ca` -> `30a3d475d3f6dd05ef1ea2c0b72a57b02ba934d8` -> `9349da42d61f00fadbab0fc1de57f01f9de92d43` -> `254ed49fde1e4183e0fc118a9274f3c7ae89ad9e` -> `64e27d0255972164a14062d7aec8a030e998b636` -> `2d1dedb82cde1923b9fddb1e04f3e0dfeecaca35` -> `cb52efbb8919e22dbb5906d0a16d694f52fd3ce8` (published `HEAD`; GitHub Actions Run #6 `52176695660` passed `6/6` jobs) + uncommitted documentation reconciliation set (`app/`, `web/`, `db/postgres/001_schema_rls.sql`, `tests/`)
 - **Legend:** `Implemented` (working code + tests) · `Partially Implemented` (working core with documented limitation) · `Specification-Only` (DDL/design written, not wired into live app runtime) · `Deferred` (explicitly disabled/locked)
 
 | # | Requirement / Workflow | Implementation Status | Code / Component | Schema / Migration | Automated Test Coverage | Verification Evidence | Known Limitation | Release Scopes Affected |
