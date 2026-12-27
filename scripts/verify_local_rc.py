@@ -139,11 +139,10 @@ def _check_backups(backup_dir: Path) -> dict:
 
 def _check_supply_chain() -> dict:
     try:
-        has_site_packages = (ROOT / ".venv/lib/python3.14/site-packages").is_dir()
         parity = check_parity(
             ROOT / "requirements.lock",
             ROOT / "sbom/cyclonedx-sbom.json",
-            check_installed=has_site_packages,
+            check_installed=True,
         )
     except Exception as exc:
         return {"status": "FAIL", "error": str(exc)}
