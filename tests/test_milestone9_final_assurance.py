@@ -69,6 +69,20 @@ def test_release_gate_negative_and_adversarial_controls() -> None:
     assert res["decisions"]["institutional_pilot"]["decision"] == "NO-GO"
     assert res["decisions"]["public_production"]["decision"] == "NO-GO"
 
+    # Regression: CHK-SQLITE-BACKUPS must resolve to an existing tracked reference (not gitignored backups/)
+    backup_chk = next(c for c in baseline["checks"] if c["check_id"] == "CHK-SQLITE-BACKUPS")
+    assert backup_chk["evidence_location"] == "docs/VERIFICATION_EVIDENCE_INDEX.md#3"
+    tracked_rel = backup_chk["evidence_location"].split("#", 1)[0]
+    assert (REPO_ROOT / tracked_rel).is_file()
+    if (REPO_ROOT / ".git").exists():
+        tracked_proc = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", tracked_rel],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        assert tracked_proc.returncode == 0, tracked_proc.stderr
+
     # CLI must default to FINAL_RELEASE_GATE_MATRIX.json and reject superseded M8 evidence
     proc_superseded = subprocess.run(
         [

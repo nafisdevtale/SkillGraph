@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from scripts.evaluate_release_gate import SCOPES, evaluate_gate
+from scripts.evaluate_release_gate import SCOPES, ensure_authoritative_evidence, evaluate_gate
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,13 +45,23 @@ def test_postgres_rls_verify_sql_columns_match_ddl_schema() -> None:
 
 
 def test_release_gate_evidence_and_fail_closed_semantics() -> None:
-    evidence_path = REPO_ROOT / "docs/RELEASE_GATE_EVIDENCE.json"
+    # Historical M8 evidence must be explicitly rejected without silent fallback
+    superseded_path = REPO_ROOT / "docs/RELEASE_GATE_EVIDENCE.json"
+    superseded_data = json.loads(superseded_path.read_text(encoding="utf-8"))
+    try:
+        ensure_authoritative_evidence(superseded_path, superseded_data)
+        raise AssertionError("Expected ValueError for superseded M8 evidence file")
+    except ValueError as exc:
+        assert "Superseded" in str(exc)
+
+    # Current release-gate semantics use authoritative Milestone 9 matrix only
+    evidence_path = REPO_ROOT / "docs/FINAL_RELEASE_GATE_MATRIX.json"
     data = json.loads(evidence_path.read_text(encoding="utf-8"))
+    ensure_authoritative_evidence(evidence_path, data)
     report = evaluate_gate(data)
     assert report["schema_valid"] is True, report["schema_errors"]
     assert report["locks_preserved"] is True
 
-    # Local dev & local RC pass after M8 external technical executions; pilot & public prod fail closed
     assert report["decisions"]["local_synthetic_dev"]["decision"] == "GO"
     assert report["decisions"]["local_synthetic_rc"]["decision"] == "GO"
     assert report["decisions"]["institutional_pilot"]["decision"] == "NO-GO"

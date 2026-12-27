@@ -59,7 +59,7 @@
       "executed_at": "2026-12-27T20:48:38Z",
       "command_or_workflow": "scripts/backup_restore.py restore --backup backups/skillgraph-20261227T201924Z.db --target /tmp/m9_restore_check.db --overwrite && python3 scripts/verify_local_rc.py",
       "result": "5/5 snapshots verified ok=true, meta_sha256_match=true; live restore drill returned integrity_check=['ok'], foreign_key_errors=0 across all 25 tables.",
-      "evidence_location": "backups/",
+      "evidence_location": "docs/VERIFICATION_EVIDENCE_INDEX.md#3",
       "independently_reviewed": false,
       "blocks_scopes": {
         "local_synthetic_dev": true,
