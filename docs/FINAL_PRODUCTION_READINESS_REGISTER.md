@@ -1,8 +1,17 @@
 # SkillGraph — Final Production Readiness Register
 
-**Date:** `2026-12-28`  
-**Release Candidate Baseline:** Commit `be117ca` + uncommitted Milestone 1–7 hardening & verification pack  
-**Maintainer / Author:** Nafis Devtale  
+- **Historical Snapshot Date (Milestone 7):** `2026-12-28` (`be117ca` + Milestone 1–7 pack, `77` automated tests, pre-M8/M9)
+- **Maintainer / Author:** Nafis Devtale
+
+> **Milestone 9 Reconciliation Note (Authoritative Gate Source = [`FINAL_RELEASE_GATE_MATRIX.json`](./FINAL_RELEASE_GATE_MATRIX.json)):**
+> The register below preserves the **Historical Milestone 7 Snapshot (`77` tests)** unchanged as historical evidence from before Milestone 8–9 verification ran.
+> In Milestone 8–9, maintainer-executed checks completed live `PostgreSQL 16.16` RLS (`PRG-10`), `pip-audit` (`0` CVEs, `PRG-09`), hardened Docker runtime (`PRG-11`), and Chrome `159` E2E + automated WCAG 2.2 AA (`PRG-12`, **not** manual assistive-technology testing), expanding the test suite to **`83` automated tests across `11` modules**.
+> On published commit `254ed49fde1e4183e0fc118a9274f3c7ae89ad9e`, GitHub Actions run `52172697907` passed `dependency-cve-scan` (`pip-audit`) and `docker-runtime-smoke`, while `browser-e2e-and-a11y` failed resolving `actions/setup-node@39370e3970a6d050b480ffad4ff0ed4d3fdee5af` and `release-gate` was skipped (**not passed**). A corrected local working-tree fix (`setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020`, `v4.4.0`) awaits manual publication and a fresh CI run.
+> Current authoritative gate state in [`FINAL_RELEASE_GATE_MATRIX.json`](./FINAL_RELEASE_GATE_MATRIX.json) and [`MILESTONE9_FINAL_ASSURANCE_REPORT.md`](./MILESTONE9_FINAL_ASSURANCE_REPORT.md): Local Synthetic Dev **`GO` (`7/7`)** · Local Synthetic RC **`GO` (`11/11`)** · Institutional Pilot **`NO-GO` (`12/18`)** · Public Production **`NO-GO` (`12/22`)**. Independent external pentesting (`PRG-14`), manual assistive-technology WCAG review, legal/DPDP `<18` consent, `CONF-14`, rubric equivalence, and institutional authorization remain unclosed.
+
+---
+
+## Historical Milestone 7 Snapshot (Preserved Baseline: `77` Tests, `2026-12-28` pre-M8/M9)
 
 Status key (strictly enforced): `PASS` · `FAIL` · `BLOCKED` · `PENDING_EXTERNAL_REVIEW` · `PENDING_DECISION` · `NOT_APPLICABLE`
 

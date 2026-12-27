@@ -1,7 +1,6 @@
 # SkillGraph — Verification Evidence Index
 
-**Date:** `2026-12-28`  
-**Baseline Commit:** `be117ca` (working tree carries Milestones 1–7 uncommitted changes; zero Git write commands executed by agent)
+- **Milestone 7 Baseline Snapshot (Sections 1–3 hashes below):** `2026-12-28` (`be117ca` + Milestone 1–7 pack; `.github/workflows/ci.yml` and gate tooling/matrices were subsequently updated in Milestones 8–9 through commit `254ed49` and the current uncommitted working tree — use [`FINAL_RELEASE_GATE_MATRIX.json`](./FINAL_RELEASE_GATE_MATRIX.json) for authoritative current gate status).
 
 ---
 

@@ -32,9 +32,10 @@ def test_ci_integrity_dependencies_permissions_pins_and_no_release() -> None:
     # Pin GitHub Actions to commit SHAs
     assert "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683" in ci
     assert "actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38" in ci
-    assert "actions/setup-node@39370e3970a6d050b480ffad4ff0ed4d3fdee5af" in ci
+    assert "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020" in ci
     assert "42375524e23c49c793f58a5414341f78a1e9a73b" not in ci
     assert "39370e3970a6d050b480ffad3ff03e8c4d9f537a" not in ci
+    assert "39370e3970a6d050b480ffad4ff0ed4d3fdee5af" not in ci
     # Release-gate must explicitly bind authoritative Milestone 9 matrix
     assert "--evidence docs/FINAL_RELEASE_GATE_MATRIX.json" in ci
     assert "RELEASE_GATE_EVIDENCE.json" not in ci

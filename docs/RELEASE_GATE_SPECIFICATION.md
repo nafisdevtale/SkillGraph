@@ -1,7 +1,8 @@
 # SkillGraph — Enforceable Release Gate Specification
 
-**Authority:** Milestone 8 Release Control (`scripts/evaluate_release_gate.py` + `docs/RELEASE_GATE_EVIDENCE.json`)  
-**Enforcement Principle:** **Strictly Fail-Closed** — zero manual override, `--force`, or waiver bypass flags exist.
+- **Current Authoritative Matrix:** [`docs/FINAL_RELEASE_GATE_MATRIX.json`](./FINAL_RELEASE_GATE_MATRIX.json) (`milestone: "M9"`)
+- **Historical Milestone 8 Origin:** `docs/RELEASE_GATE_EVIDENCE.json` (`milestone: "M8"`, preserved historically; rejected with exit `1` by `scripts/evaluate_release_gate.py` via `ensure_authoritative_evidence()`)
+- **Enforcement Principle:** **Strictly Fail-Closed** — zero manual override, `--force`, or waiver bypass flags exist; `PASS` checks additionally enforce timezone-aware UTC timestamps (`<=30` days old, no future skew `>5m`), repo evidence paths, and `independently_reviewed=true` on external reviews.
 
 ---
 
