@@ -1,9 +1,13 @@
 # SkillGraph — Milestone 9 Final Assurance & Handover Readiness Report
 
-**Date:** `2026-12-27` UTC (`2026-12-28` IST)  
-**Repository:** `https://github.com/nafisdevtale/SkillGraph.git` (`main...origin/main`, base commit `be117ca`, uncommitted local working tree)  
-**Author:** Nafis Devtale  
-**Incremental Spend:** INR 0 · **Mandatory External AI APIs:** 0 (`ai_model_in_use=false`, `agents_implemented=false`)
+- **Date:** `2026-12-27` UTC (`2026-12-28` IST)
+- **Repository:** `https://github.com/nafisdevtale/SkillGraph.git` (`main...origin/main`)
+- **Snapshot & Evidence Separation:**
+  - Prior public remote commit reviewed: `30a3d475d3f6dd05ef1ea2c0b72a57b02ba934d8` (after base `be117ca`)
+  - Current `main` / `origin/main` HEAD: `9349da42d61f00fadbab0fc1de57f01f9de92d43`
+  - Current local working-tree correction set: uncommitted hygiene and evidence-integrity pass on top of `9349da42d61f00fadbab0fc1de57f01f9de92d43` (not yet committed, pushed, merged, independently reviewed, or run on GitHub Actions)
+- **Author:** Nafis Devtale
+- **Incremental Spend:** INR 0 · **Mandatory External AI APIs:** 0 (`ai_model_in_use=false`, `agents_implemented=false`)
 
 ---
 
@@ -22,9 +26,9 @@ To prevent ambiguity between internal verification and external sign-off, every 
 
 This assurance pass re-executed Milestone 8 verification commands on synthetic fixtures, aligned PostgreSQL versioning, hardened CI workflow pinning and fail-closed gate wiring, verified cross-layer traceability, and consolidated all non-automatable human handover obligations into [`FINAL_HANDOVER_CHECKLIST.md`](./FINAL_HANDOVER_CHECKLIST.md).
 
-All **automated and maintainer-executed verification** on synthetic data passes (`83` pytest cases, SQLite `001`–`007` integrity, `5` verified backups + live restore drill, `pip-audit` `0` CVEs, live `PostgreSQL 16.16` `FORCE ROW LEVEL SECURITY` verification, hardened non-root read-only Docker runtime, Chrome E2E + `12`-view automated WCAG 2.2 AA check, and fail-closed evaluation of [`FINAL_RELEASE_GATE_MATRIX.json`](./FINAL_RELEASE_GATE_MATRIX.json)).
+All **automated and maintainer-executed verification** on synthetic data passes for its recorded snapshot: prior Milestone 9 maintainer-executed runs (`2026-12-27T20:48..20:50Z` on the pre-commit working tree: `5` backups + restore drill, `pip-audit` `0` CVEs, live `PostgreSQL 16.16` `FORCE ROW LEVEL SECURITY` verification, hardened non-root read-only Docker runtime, and Chrome E2E + `12`-view automated WCAG 2.2 AA check) alongside post-correction local automated checks on the current local working tree (`83` pytest cases, SQLite `001`–`007` integrity, `git diff --check`, CI YAML parse, and fail-closed evaluation of [`FINAL_RELEASE_GATE_MATRIX.json`](./FINAL_RELEASE_GATE_MATRIX.json)).
 
-Four technical findings (`M9-FND-01`..`M9-FND-04` in [`MILESTONE9_FINDINGS_REGISTER.md`](./MILESTONE9_FINDINGS_REGISTER.md)) plus post-audit CI action SHA corrections and authoritative matrix binding were remediated and verified locally. Actual GitHub Actions execution remains unrun on GitHub until pushed manually by the repository owner.
+Four technical findings (`M9-FND-01`..`M9-FND-04` in [`MILESTONE9_FINDINGS_REGISTER.md`](./MILESTONE9_FINDINGS_REGISTER.md)) plus post-`30a3d47` CI action SHA corrections and authoritative matrix binding (`M9-FND-06`) were remediated and verified locally. These local working-tree corrections are uncommitted/unpushed; no GitHub Actions workflow has executed on them yet, and zero independent external review has occurred.
 
 **Controlled institutional pilot (`NO-GO`) and public production (`NO-GO`) remain strictly blocked** pending independent external review, institutional infrastructure readiness, and legal/governance authorization.
 

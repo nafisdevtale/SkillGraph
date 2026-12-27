@@ -1,7 +1,7 @@
 # SkillGraph — Requirement to Implementation Traceability Matrix
 
-**Baseline:** Commit `be117ca` + Milestones 1–9 (`app/`, `web/`, `db/postgres/001_schema_rls.sql`, `tests/`)  
-**Legend:** `Implemented` (working code + tests) · `Partially Implemented` (working core with documented limitation) · `Specification-Only` (DDL/design written, not wired into live app runtime) · `Deferred` (explicitly disabled/locked)
+- **Baseline:** `be117ca` -> `30a3d475d3f6dd05ef1ea2c0b72a57b02ba934d8` -> `9349da42d61f00fadbab0fc1de57f01f9de92d43` + uncommitted local hygiene pass (`app/`, `web/`, `db/postgres/001_schema_rls.sql`, `tests/`)
+- **Legend:** `Implemented` (working code + tests) · `Partially Implemented` (working core with documented limitation) · `Specification-Only` (DDL/design written, not wired into live app runtime) · `Deferred` (explicitly disabled/locked)
 
 | # | Requirement / Workflow | Implementation Status | Code / Component | Schema / Migration | Automated Test Coverage | Verification Evidence | Known Limitation | Release Scopes Affected |
 |---|---|---|---|---|---|---|---|---|

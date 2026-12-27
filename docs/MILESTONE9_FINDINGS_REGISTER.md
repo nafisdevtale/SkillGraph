@@ -1,7 +1,7 @@
 # SkillGraph — Milestone 9 Findings & Remediation Register
 
-**Audit Date:** `2026-12-27` UTC (`2026-12-28` IST)  
-**Scope:** Independent technical reproduction & cross-layer consistency audit post-Milestone 8.
+- **Audit Date:** `2026-12-27` UTC (`2026-12-28` IST)
+- **Scope:** Maintainer-executed technical reproduction & cross-layer consistency audit (distinguishing remote commit `30a3d475d3f6dd05ef1ea2c0b72a57b02ba934d8`, `HEAD` `9349da42d61f00fadbab0fc1de57f01f9de92d43`, and the uncommitted local working tree).
 
 | Finding ID | Category | Discrepancy / Defect Discovered | Root Cause | Disposition & Exact Correction | Regression Test / Proof |
 |---|---|---|---|---|---|

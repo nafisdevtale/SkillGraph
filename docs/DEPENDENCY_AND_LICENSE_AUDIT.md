@@ -1,8 +1,8 @@
 # Dependency, License, and Supply-Chain Audit
 
-**Generated:** `2026-12-27`  
-**Artifacts:** [`requirements.lock`](../requirements.lock) · [`sbom/cyclonedx-sbom.json`](../sbom/cyclonedx-sbom.json)  
-**Generator:** `python3 scripts/generate_sbom.py`
+- **Generated:** `2026-12-27`
+- **Artifacts:** [`requirements.lock`](../requirements.lock) · [`sbom/cyclonedx-sbom.json`](../sbom/cyclonedx-sbom.json)
+- **Generator:** `python3 scripts/generate_sbom.py`
 
 ## Summary of Installed Runtime & Test Packages (22 non-pip packages)
 
