@@ -31,8 +31,13 @@ def test_ci_integrity_dependencies_permissions_pins_and_no_release() -> None:
     assert "permissions:\n  contents: read" in ci
     # Pin GitHub Actions to commit SHAs
     assert "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683" in ci
-    assert "actions/setup-python@42375524e23c49c793f58a5414341f78a1e9a73b" in ci
-    assert "actions/setup-node@39370e3970a6d050b480ffad3ff03e8c4d9f537a" in ci
+    assert "actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38" in ci
+    assert "actions/setup-node@39370e3970a6d050b480ffad4ff0ed4d3fdee5af" in ci
+    assert "42375524e23c49c793f58a5414341f78a1e9a73b" not in ci
+    assert "39370e3970a6d050b480ffad3ff03e8c4d9f537a" not in ci
+    # Release-gate must explicitly bind authoritative Milestone 9 matrix
+    assert "--evidence docs/FINAL_RELEASE_GATE_MATRIX.json" in ci
+    assert "RELEASE_GATE_EVIDENCE.json" not in ci
     # Loopback only for CI Postgres service
     assert "127.0.0.1:5432:5432" in ci
     # Explicit anti-skip requirement on release-gate
@@ -52,9 +57,9 @@ def test_ci_integrity_dependencies_permissions_pins_and_no_release() -> None:
 
 
 def test_release_gate_negative_and_adversarial_controls() -> None:
-    ev_path = REPO_ROOT / "docs/RELEASE_GATE_EVIDENCE.json"
+    ev_path = REPO_ROOT / "docs/FINAL_RELEASE_GATE_MATRIX.json"
     baseline = json.loads(ev_path.read_text(encoding="utf-8"))
-    ref_time = datetime(2026, 12, 27, 20, 50, tzinfo=timezone.utc)
+    ref_time = datetime(2026, 12, 27, 20, 52, tzinfo=timezone.utc)
     res = evaluate_gate(baseline, reference_time=ref_time)
     assert res["schema_valid"] is True, res["schema_errors"]
     assert res["locks_preserved"] is True
@@ -62,6 +67,32 @@ def test_release_gate_negative_and_adversarial_controls() -> None:
     assert res["decisions"]["local_synthetic_rc"]["decision"] == "GO"
     assert res["decisions"]["institutional_pilot"]["decision"] == "NO-GO"
     assert res["decisions"]["public_production"]["decision"] == "NO-GO"
+
+    # CLI must default to FINAL_RELEASE_GATE_MATRIX.json and reject superseded M8 evidence
+    proc_superseded = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/evaluate_release_gate.py"),
+            "--evidence",
+            str(REPO_ROOT / "docs/RELEASE_GATE_EVIDENCE.json"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_superseded.returncode == 1
+    assert "Superseded" in proc_superseded.stderr
+
+    proc_default = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/evaluate_release_gate.py"),
+            "--target-scope",
+            "local_synthetic_rc",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_default.returncode == 0, proc_default.stderr
 
     # 1. Missing required check
     missing_chk = copy.deepcopy(baseline)

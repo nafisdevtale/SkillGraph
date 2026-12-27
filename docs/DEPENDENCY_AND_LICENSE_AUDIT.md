@@ -33,8 +33,10 @@
 
 ## Findings & Honest Limitations
 
-1. **No GPL / AGPL / SSPL licenses** were observed in the metadata of installed packages.
-2. **`certifi` is `MPL-2.0`** (weak file-level copyleft). Using it unmodified as a standard dependency is generally compatible with proprietary or permissive projects, but **formal legal clearance is not claimed here**.
-3. **Offline CVE scan unavailable:** This sandbox environment has no network access and `pip-audit` is not installed locally. Online vulnerability scanning **must** be executed on a networked host or via `.github/workflows/ci.yml` (`pip-audit -r requirements.lock`) before public deployment.
-4. **No external paid AI SDKs or API clients** are installed or required.
-5. **Frontend:** Zero npm build dependencies (`web/app.js` is plain ES module JavaScript).
+1. **Repository root license absent:** **No root `LICENSE` file is currently present** in the repository. Choosing an explicit distribution license remains an unresolved legal decision (`HO-03` in [`FINAL_HANDOVER_CHECKLIST.md`](./FINAL_HANDOVER_CHECKLIST.md)).
+2. **No GPL / AGPL / SSPL licenses** were observed in the metadata of installed packages.
+3. **`certifi` is `MPL-2.0`** (weak file-level copyleft). Using it unmodified as a standard dependency is commonly compatible with permissive or proprietary projects, but **formal legal clearance is not claimed here**.
+4. **Online CVE scan (`pip-audit`):** Maintained locally via ephemeral Docker container execution (`0` known vulnerabilities reported in Milestone 8/9 maintainer-executed runs) and automated in `.github/workflows/ci.yml` (`pip-audit -r requirements.lock`). Offline fallback checks use `scripts/generate_sbom.py --check`.
+5. **No external paid AI SDKs or API clients** are installed or required.
+6. **Frontend:** Zero npm build dependencies (`web/app.js` is plain ES module JavaScript).
+7. **No IP claims:** Nothing in this dependency audit asserts copyright originality, patentability, ownership, or trademark clearance (`Patent/IP = NO-GO / DEFERRED`).

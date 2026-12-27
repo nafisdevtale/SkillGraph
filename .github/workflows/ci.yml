@@ -14,10 +14,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-python@42375524e23c49c793f58a5414341f78a1e9a73b # v5.4.0
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
         with:
           python-version: "3.14"
-      - uses: actions/setup-node@39370e3970a6d050b480ffad3ff03e8c4d9f537a # v4.1.0
+      - uses: actions/setup-node@39370e3970a6d050b480ffad4ff0ed4d3fdee5af # v4
         with:
           node-version: "22"
       - name: Install pinned dependencies
@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-python@42375524e23c49c793f58a5414341f78a1e9a73b # v5.4.0
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
         with:
           python-version: "3.14"
       - name: Run pip-audit against requirements.lock
@@ -117,10 +117,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-python@42375524e23c49c793f58a5414341f78a1e9a73b # v5.4.0
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
         with:
           python-version: "3.14"
-      - uses: actions/setup-node@39370e3970a6d050b480ffad3ff03e8c4d9f537a # v4.1.0
+      - uses: actions/setup-node@39370e3970a6d050b480ffad4ff0ed4d3fdee5af # v4
         with:
           node-version: "22"
       - name: Install pinned Python dependencies & resolve browser path
@@ -153,17 +153,17 @@ jobs:
       needs.browser-e2e-and-a11y.result == 'success'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-python@42375524e23c49c793f58a5414341f78a1e9a73b # v5.4.0
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
         with:
           python-version: "3.14"
-      - name: Enforce local synthetic RC gate and confirm pilot/production remain blocked
+      - name: Enforce authoritative Milestone 9 release gate and confirm pilot/production remain blocked
         run: |
-          python scripts/evaluate_release_gate.py --target-scope local_synthetic_rc
-          if python scripts/evaluate_release_gate.py --target-scope institutional_pilot >/dev/null; then
+          python scripts/evaluate_release_gate.py --target-scope local_synthetic_rc --evidence docs/FINAL_RELEASE_GATE_MATRIX.json
+          if python scripts/evaluate_release_gate.py --target-scope institutional_pilot --evidence docs/FINAL_RELEASE_GATE_MATRIX.json >/dev/null; then
             echo "ERROR: institutional_pilot gate must fail closed without legal & institutional sign-off"
             exit 1
           fi
-          if python scripts/evaluate_release_gate.py --target-scope public_production >/dev/null; then
+          if python scripts/evaluate_release_gate.py --target-scope public_production --evidence docs/FINAL_RELEASE_GATE_MATRIX.json >/dev/null; then
             echo "ERROR: public_production gate must fail closed without legal, audit anchoring & IP clearance"
             exit 1
           fi

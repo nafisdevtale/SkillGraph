@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Fail-closed SkillGraph Release Gate evaluator.
 
-Evaluates docs/RELEASE_GATE_EVIDENCE.json (or FINAL_RELEASE_GATE_MATRIX.json) across
-four distinct release scopes:
+Evaluates the authoritative Milestone 9 matrix (docs/FINAL_RELEASE_GATE_MATRIX.json)
+across four distinct release scopes:
   1. local_synthetic_dev
   2. local_synthetic_rc
   3. institutional_pilot
   4. public_production
 
 Design guarantees:
+- Authoritative matrix enforcement: CLI evaluation defaults to
+  docs/FINAL_RELEASE_GATE_MATRIX.json and refuses superseded Milestone 8 evidence
+  (docs/RELEASE_GATE_EVIDENCE.json or milestone != 'M9') with zero fallback.
 - Strictly fail-closed: only status == "PASS" satisfies a gate requirement.
 - BLOCKED, FAIL, PENDING_EXTERNAL_REVIEW, PENDING_DECISION, NOT_APPLICABLE, or missing
   checks all block promotion.
@@ -28,7 +31,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_EVIDENCE = ROOT / "docs" / "RELEASE_GATE_EVIDENCE.json"
+DEFAULT_EVIDENCE = ROOT / "docs" / "FINAL_RELEASE_GATE_MATRIX.json"
+AUTHORITATIVE_MILESTONE = "M9"
 MAX_ALLOWED_AGE_DAYS = 30
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 
@@ -272,9 +276,29 @@ def evaluate_gate(
     }
 
 
+def ensure_authoritative_evidence(evidence_path: Path, data: dict) -> None:
+    """Reject superseded release-gate evidence files and prevent silent fallback."""
+    resolved = evidence_path.resolve()
+    if resolved != DEFAULT_EVIDENCE.resolve():
+        raise ValueError(
+            f"Superseded or non-authoritative evidence rejected ({evidence_path}); "
+            f"only authoritative matrix {DEFAULT_EVIDENCE.relative_to(ROOT)} is permitted"
+        )
+    if data.get("milestone") != AUTHORITATIVE_MILESTONE:
+        raise ValueError(
+            f"Superseded evidence milestone rejected: expected {AUTHORITATIVE_MILESTONE!r}, "
+            f"got {data.get('milestone')!r}"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fail-closed SkillGraph Release Gate Evaluator (zero overrides)")
-    parser.add_argument("--evidence", type=Path, default=DEFAULT_EVIDENCE, help="Path to RELEASE_GATE_EVIDENCE.json")
+    parser.add_argument(
+        "--evidence",
+        type=Path,
+        default=DEFAULT_EVIDENCE,
+        help="Path to authoritative Milestone 9 FINAL_RELEASE_GATE_MATRIX.json",
+    )
     parser.add_argument(
         "--target-scope",
         choices=SCOPES,
@@ -291,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         data = json.loads(args.evidence.read_text(encoding="utf-8"))
+        ensure_authoritative_evidence(args.evidence, data)
         report = evaluate_gate(data, max_age_days=args.max_age_days)
     except Exception as exc:
         err = {"schema_valid": False, "schema_errors": [str(exc)], "decisions": {}}

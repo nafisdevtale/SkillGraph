@@ -1,108 +1,67 @@
 # SkillGraph — Proof to Opportunity
 
-**QUASAR 5.0 / PS03 EdTech · Runnable, synthetic-data first prototype**
+**Synthetic-data-first, human-reviewed competency and placement readiness platform.**
 
-A transparent proof-to-placement workflow for engineering students, placement officers and authorised recruiters. The objective is to make skill claims inspectable, gaps actionable, eligibility decisions understandable and officer action auditable. This is an early **demonstrator**, not a production campus placement platform or a trained AI system.
+SkillGraph connects student evidence, independent human rubric verification, deterministic eligibility & skill-gap closure workflows, and college-scoped placement orchestration.
 
-## Quick start
+## Current Implementation & Architecture Boundaries
 
-Requires Python **3.11+**. No paid cloud services or frontend build step is necessary.
+- **Application runtime:** Python FastAPI (`app/main.py`) + **SQLite** (`skillgraph.db`, non-destructive migrations `001`–`007` via `app/migrations.py` & `scripts/migrate.py`).
+- **PostgreSQL status:** PostgreSQL DDL and Row-Level Security (`db/postgres/001_schema_rls.sql`) plus transactional two-tenant `skillgraph_app` RLS tests (`scripts/verify_postgres_rls.sql`) have been verified against `PostgreSQL 16` (`postgres:16-alpine`), **but the Python application runtime has NOT migrated to PostgreSQL**. Multi-college production scaling still requires a PostgreSQL driver adapter and shared rate-limit/object storage.
+- **Human verification mandatory:** Submitted evidence (`submitted`) never verifies skills automatically. Competency verification requires human assessor rubric scoring (`0–4` across understanding, independent execution, and validation) with expiry tracking (`30–730` days). Non-`"verified"` skill levels (`proficient`/`advanced`) fail closed (`unknown_pending_verification`) until a rubric equivalence contract is formally approved.
+- **AI features and autonomous agents are disabled:** `GET /api/health` reports `"ai_model_in_use": false` and `"agents_implemented": false`. Zero external paid AI APIs or AI SDKs are installed or required (`A7: MANDATORILY_DISABLED`, INR 0 spend).
+- **Synthetic data only:** All seeded accounts, institutions, and verification tests use synthetic data. Never load real student records, credentials, or production secrets into a local or demo instance.
+
+## Reproducible Installation & Local Quick Start
+
+Tested with **Python 3.14** using pinned lockfile dependencies ([`requirements.lock`](./requirements.lock)):
 
 ```bash
 cd skillgraph-quasar-mvp
-python -m venv .venv
-# Windows PowerShell: .venv\Scripts\Activate.ps1
-# macOS/Linux:
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-# Recommended for persistent tokens across restarts: set SKILLGRAPH_SIGNING_KEY
+python3 -m venv .venv
+source .venv/bin/activate   # Windows PowerShell: .venv\Scripts\Activate.ps1
+python3 -m pip install --no-cache-dir -r requirements.lock
+
+# Explicit local synthetic development startup (fail-closed production defaults stay off unless configured):
+export SKILLGRAPH_ENV=development
+export SKILLGRAPH_ENABLE_DEMO=true
+export SKILLGRAPH_SEED_DEMO=true
+export SKILLGRAPH_COOKIE_SECURE=false
+export SKILLGRAPH_EXPOSE_DOCS=true
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Visit **http://127.0.0.1:8000/**. API documentation: **http://127.0.0.1:8000/docs**.
+- Local UI: `http://127.0.0.1:8000/` · OpenAPI docs (dev only when `SKILLGRAPH_EXPOSE_DOCS=true`): `http://127.0.0.1:8000/docs`.
+- Synthetic demo credentials (disabled when `SKILLGRAPH_ENV=production`): password **`DemoPass123!`** for seeded accounts (`rahul@northstar.demo`, `officer@northstar.demo`, `reviewer@northstar.demo`, `admin@northstar.demo`, `recruiter@northstar.demo`, `aarav@harbor.demo`, `officer@harbor.demo`, `platform@skillgraph.demo`). Never reuse demo passwords in staging or production.
+- For production container/environment deployment configuration, see [`.env.example`](./.env.example), [`Dockerfile`](./Dockerfile), [`docker-compose.yml`](./docker-compose.yml), and [`docs/DEPLOYMENT_AND_OPERATIONS.md`](./docs/DEPLOYMENT_AND_OPERATIONS.md).
 
-The database is initialized and seeded automatically on the first boot. To reset synthetic demo data, stop the server and delete `skillgraph.db` from the project folder. Never delete a real user database as a reset strategy.
-
-### Demo accounts (fictional)
-
-All accounts use password **`DemoPass123!`**, *only in the local demo*.
-
-| Persona | Email | Tenant |
-|---|---|---|
-| Student Rahul | `rahul@northstar.demo` | Northstar Engineering College |
-| Student Priya | `priya@northstar.demo` | Northstar Engineering College |
-| Placement officer | `officer@northstar.demo` | Northstar Engineering College |
-| Recruiter | `recruiter@northstar.demo` | Northstar Engineering College |
-| Student Aarav | `aarav@harbor.demo` | Harbor Institute of Technology |
-| Placement officer | `officer@harbor.demo` | Harbor Institute of Technology |
-
-## What actually works today
-
-- **Three role-specific interfaces**: student, T&P officer and recruiter.
-- **Two synthetic college tenants**. Every protected query is scoped by authenticated tenant ID. Cross-college access is tested; production database row-level security is a planned hardening step.
-- **Evidence-backed skills**: declared → evidence-linked → reviewer-verified → expired. A repository or uploaded file *never automatically verifies competence*.
-- **Independent reviewer-scored rubric**: understanding, independent execution, validation, with explicit notes, reviewer attribution and one-year demo expiration. This verifies a demonstrated capability, *not historical file authorship*.
-- **GitHub public metadata ingestion**: read-only, only after opt-in; uses GitHub's public repository REST endpoint. No OAuth/private repositories; metadata remains unverified until human review.
-- **Evidence-to-opportunity gap checks**: jobs define verified required skills plus CGPA and backlog thresholds. Every rule failure receives a reason and suggested proof-producing practice tasks.
-- **Versioned eligibility checks and appeals**: job rule version saved with every application, applications await officer approval, student appeals receive officer review.
-- **Campus drive management**: officers can create drives and update qualification rules; derived skill-gap coverage uses only the college's registered job requirements.
-- **Practice rounds**: 30 per-student aptitude practice items + 2 technical-reasoning knowledge checks + unscored interview reflection. This is *not* an independently validated coding or interview evaluation.
-- **Recruiter consent**: recruiters see only students explicitly opted in within the same college, and only their unexpired reviewer-verified skills.
-- **Printable resume**: student-controlled printable profile reflecting actual verification states. Browser Print can save to PDF.
-- **Governance**: role checks, scoped queries, audit events with SHA-256 hash links and a verification endpoint, no black-box candidate ranking.
-
-## Demonstration script (end-to-end)
-
-1. Sign in as **Rahul**. Open **Skill passport**: Python and REST API demo evidence are marked `evidence-linked`, not verified. SQL is just `claimed`.
-2. Open **Opportunities** → Nimbus Systems. Observe `Missing verified skills: Python, SQL, REST APIs` and the proof-generating learning path. An application is not approved by the system.
-3. On **Skill passport**, submit evidence for **SQL** (`lab`, `SQL integration task`, with an illustrative description).
-4. Sign out and enter **officer@northstar.demo**. In **Evidence reviews**, assess Python, SQL and REST APIs using a simulated educational assessment and **record honest notes** and rubric scores. In a real setting, these scores must only be entered after observing an actual practical challenge. For competition demonstration, clearly state the review is simulated.
-5. Return as **Rahul**. Nimbus eligibility can now pass the current rules. Select **Apply**. The application status becomes `pending_officer_review`.
-6. As the **officer**, open **Applications & appeals** and explicitly approve or reject the application. Change a job rule and observe the incremented rule version; the previous application keeps its original rule snapshot.
-7. As **Rahul**, open **Consent & privacy** and enable recruiter sharing. The **recruiter** can now see only Rahul's reviewer-verified skills. Revoke sharing and he disappears from discovery.
-8. As the **officer**, open **Governance** to inspect the audit chain verification. Sign into **Harbor** to show there is no access to Northstar students or drives.
-
-## Run automated tests
+## Verification & Fail-Closed Release Gate
 
 ```bash
-python -m pytest tests -q
+python3 -m pytest tests -v
+node --check web/app.js
+python3 scripts/generate_sbom.py --check
+python3 scripts/migrate.py status
+python3 scripts/verify_local_rc.py
+python3 scripts/evaluate_release_gate.py --evidence docs/FINAL_RELEASE_GATE_MATRIX.json --target-scope local_synthetic_rc
 ```
 
-The suite covers authentication, tenant boundaries, evidence status transitions, reviewer rubric rules, GitHub consent, recruiter access, eligibility snapshots, human decision gates, appeals, audit chain checks and mock-assessment boundaries.
+- **Local synthetic development & local synthetic release candidate:** **`GO`** (maintainer-executed & automated verification complete across `83` tests, SQLite `001`–`007`, hardened Docker runtime, Chrome E2E & automated WCAG 2.2 AA checks, and `pip-audit`).
+- **Controlled institutional pilot (real student data):** **`NO-GO`**
+- **Public production deployment:** **`NO-GO`**
+- **Pending external reviews & human governance decisions:** Independent external penetration testing and manual assistive-technology (VoiceOver/NVDA/Orca) WCAG 2.2 AA verification remain `PENDING_EXTERNAL_REVIEW`; institutional authorization, DPDP `<18` parental consent, `CONF-14`, rubric equivalence, hosting/TLS/off-host backup/CERT-In ops, external audit-log anchoring, and IP/legal review remain `PENDING_DECISION` / `BLOCKED` in [`docs/FINAL_HANDOVER_CHECKLIST.md`](./docs/FINAL_HANDOVER_CHECKLIST.md).
 
-## Technical layout
+## Repository Layout
 
-```text
-skillgraph-quasar-mvp/
-├── app/
-│   ├── main.py             # FastAPI, routes, policy, eligibility and audits
-│   └── store.py            # SQLite schema, seed, password hashing, audit writes
-├── web/
-│   ├── index.html          # Application shell
-│   ├── styles.css          # Responsive UI
-│   └── app.js              # Interactive role-based frontend (no build step)
-├── tests/test_workflows.py # End-to-end API/security acceptance tests
-├── docs/
-│   ├── REQUIREMENTS.md     # Official PS03 coverage and missing capabilities
-│   ├── ARCHITECTURE.md     # Data flows, safety and production migration
-│   └── SUBMISSION.md       # QUASAR positioning and evidence-first approach
-├── .env.example
-└── requirements.txt
-```
+- `app/` — FastAPI routes (`app/main.py`), fail-closed settings (`app/config.py`), auth/upload/logging security (`app/security.py`), migrations `001`–`007` (`app/migrations.py`), SQLite store (`app/store.py`).
+- `web/` — Vanilla ES module frontend (`web/index.html`, `web/styles.css`, `web/app.js`), using `HttpOnly` cookies + in-memory `X-CSRF-Token`.
+- `db/postgres/001_schema_rls.sql` — PostgreSQL 16 schema specification (`FORCE ROW LEVEL SECURITY`, `skillgraph_app` `NOBYPASSRLS`).
+- `scripts/` — Migration CLI, WAL-safe backup/restore CLI, SBOM `--check` generator, PostgreSQL RLS harness, Chrome CDP E2E runner, offline RC verifier, and fail-closed release gate evaluator.
+- `tests/` — Automated verification suites (`tests/test_workflows.py` through `tests/test_milestone9_final_assurance.py`).
+- `docs/` — Operational guides, dependency audit, traceability matrix, final handover checklist, and authoritative release-gate matrix ([`docs/FINAL_RELEASE_GATE_MATRIX.json`](./docs/FINAL_RELEASE_GATE_MATRIX.json)).
 
-## Credibility / important limitations
+## Licensing, Dependencies & Legal Notices
 
-**Do not advertise this prototype as already implementing** agentic LLM workflows, live industry-demand analytics, production-grade identity verification, real LeetCode OAuth, full coding sandboxes, automated interview assessment, calendar/email orchestration, live salary/placement predictions, calibrated fairness monitoring, production verifiable credentials or GDPR/DPDP compliance certification. These are future requirements tracked in [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md).
-
-- All seeded names, institutions, companies, and historical achievements are **fictional**.
-- The application uses SQLite and app-level tenant scoping, suitable for a local proof of concept. A real multi-tenant release requires PostgreSQL RLS, tested migrations, server-side account provisioning and defence-in-depth isolation.
-- Demo credentials are intentionally published. Do not expose this application to the public Internet, or upload real student information, project secrets or recruiting records.
-- The JWT-like HMAC session is intentionally minimal, uses an in-memory secret unless configured, and needs stronger security controls for real deployment: TLS, hardened sessions, CSRF strategy, rate limiting, secure cookie policy, password reset/MFA, key rotation, logging, retention and deletion APIs.
-- Audit hash chains detect accidental modifications to records but are **not independently tamper-proof** unless externally anchored.
-- No ML training or model inference runs; the 'gap engine' is **deterministic and explainable**, not an autonomous AI agent. A reviewer-approval agent workflow is specified for a later phase.
-
-## Competition fit
-
-Official PS: https://quasar-vppcoe.vercel.app/tracks/t-3
-
-Use this artifact as the **technical core** for your presentation and subsequent build. Avoid claiming features merely because they appear in the event's requirements. The honest differentiation is verified skill provenance plus reversible human-reviewed progress from evidence to opportunity.
+- **Root repository license:** **No root `LICENSE` file is currently present in this repository.** Selecting and adding an explicit repository license remains an unresolved legal decision (`HO-03` in [`docs/FINAL_HANDOVER_CHECKLIST.md`](./docs/FINAL_HANDOVER_CHECKLIST.md)).
+- **Third-party dependencies:** Pinned in [`requirements.lock`](./requirements.lock) and cataloged in [`sbom/cyclonedx-sbom.json`](./sbom/cyclonedx-sbom.json) and [`docs/DEPENDENCY_AND_LICENSE_AUDIT.md`](./docs/DEPENDENCY_AND_LICENSE_AUDIT.md). Observed packages are permissive except `certifi` (`MPL-2.0`), whose compatibility with the final repository distribution license requires qualified legal review.
+- **No IP, patent, or trademark claims:** Patent, copyright registration, and trademark (`SKILLGRAPH`) clearance remain `NO-GO / DEFERRED` (`HO-12`); nothing in this repository constitutes legal, patentability, ownership, or trademark clearance.
