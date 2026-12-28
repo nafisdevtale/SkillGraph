@@ -1235,6 +1235,134 @@ def _migration_008_security_audit_and_ops_hardening(c: sqlite3.Connection) -> No
     )
 
 
+def _migration_009_concurrency_and_reviewer_coi(c: sqlite3.Connection) -> None:
+    """Batch 3: Optimistic concurrency row_version tokens & reviewer COI declarations/enforcement."""
+    for tbl in (
+        "evidence",
+        "jobs",
+        "applications",
+        "placement_schedules",
+        "placement_offers",
+        "appeals",
+    ):
+        if "row_version" not in _table_columns(c, tbl):
+            c.execute(f"ALTER TABLE {tbl} ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1")
+
+    c.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS reviewer_coi_declarations (
+            id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id                 INTEGER NOT NULL REFERENCES tenants(id),
+            target_type               TEXT NOT NULL CHECK (target_type IN ('evidence','mock')),
+            target_id                 INTEGER NOT NULL,
+            student_id                INTEGER NOT NULL REFERENCES users(id),
+            reviewer_id               INTEGER NOT NULL REFERENCES users(id),
+            declaration_status        TEXT NOT NULL CHECK (declaration_status IN (
+                                          'no_known_conflict','conflict_declared','review_declined',
+                                          'reassigned_pending','reassigned'
+                                      )),
+            conflict_reason_code      TEXT NOT NULL DEFAULT 'none' CHECK (conflict_reason_code IN (
+                                          'none','self_review','personal_or_family',
+                                          'mentor_or_supervisor','department_policy',
+                                          'other_declared','unresolved_policy'
+                                      )),
+            rationale                 TEXT NOT NULL DEFAULT '',
+            policy_version            TEXT NOT NULL DEFAULT 'institutional_baseline_v1',
+            reassigned_to_reviewer_id INTEGER REFERENCES users(id),
+            decided_by                INTEGER REFERENCES users(id),
+            decided_at                TEXT,
+            row_version               INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+            created_at                TEXT NOT NULL,
+            updated_at                TEXT NOT NULL,
+            CHECK (reviewer_id <> student_id),
+            CHECK (reassigned_to_reviewer_id IS NULL OR (reassigned_to_reviewer_id <> student_id AND reassigned_to_reviewer_id <> reviewer_id)),
+            UNIQUE (tenant_id, target_type, target_id, reviewer_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_coi_decl_tenant_target
+            ON reviewer_coi_declarations(tenant_id, target_type, target_id, declaration_status);
+        CREATE INDEX IF NOT EXISTS idx_coi_decl_tenant_reviewer
+            ON reviewer_coi_declarations(tenant_id, reviewer_id, declaration_status);
+
+        CREATE TRIGGER IF NOT EXISTS trg_mock_reviews_no_self_ins
+        BEFORE INSERT ON mock_reviews
+        BEGIN
+            SELECT RAISE(ABORT, 'SELF_REVIEW_PROHIBITED')
+            WHERE EXISTS (
+                SELECT 1 FROM mocks m
+                WHERE m.id = NEW.mock_id AND m.tenant_id = NEW.tenant_id AND m.user_id = NEW.reviewer_id
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_mock_reviews_no_self_upd
+        BEFORE UPDATE ON mock_reviews
+        BEGIN
+            SELECT RAISE(ABORT, 'TENANT_ISOLATION_VIOLATION')
+            WHERE NOT EXISTS (
+                SELECT 1 FROM mocks WHERE id = NEW.mock_id AND tenant_id = NEW.tenant_id
+            ) OR NOT EXISTS (
+                SELECT 1 FROM users WHERE id = NEW.reviewer_id AND tenant_id = NEW.tenant_id
+            );
+            SELECT RAISE(ABORT, 'SELF_REVIEW_PROHIBITED')
+            WHERE EXISTS (
+                SELECT 1 FROM mocks m
+                WHERE m.id = NEW.mock_id AND m.tenant_id = NEW.tenant_id AND m.user_id = NEW.reviewer_id
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_coi_decl_tenant_iso_ins
+        BEFORE INSERT ON reviewer_coi_declarations
+        BEGIN
+            SELECT RAISE(ABORT, 'TENANT_ISOLATION_VIOLATION')
+            WHERE NOT EXISTS (
+                SELECT 1 FROM users WHERE id = NEW.student_id AND tenant_id = NEW.tenant_id
+            ) OR NOT EXISTS (
+                SELECT 1 FROM users WHERE id = NEW.reviewer_id AND tenant_id = NEW.tenant_id
+            ) OR (
+                NEW.reassigned_to_reviewer_id IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM users WHERE id = NEW.reassigned_to_reviewer_id AND tenant_id = NEW.tenant_id
+                )
+            ) OR (
+                NEW.decided_by IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM users WHERE id = NEW.decided_by AND tenant_id = NEW.tenant_id
+                )
+            ) OR NOT (
+                (NEW.target_type = 'evidence' AND EXISTS (
+                    SELECT 1 FROM evidence e WHERE e.id = NEW.target_id AND e.tenant_id = NEW.tenant_id AND e.user_id = NEW.student_id
+                )) OR (NEW.target_type = 'mock' AND EXISTS (
+                    SELECT 1 FROM mocks m WHERE m.id = NEW.target_id AND m.tenant_id = NEW.tenant_id AND m.user_id = NEW.student_id
+                ))
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_coi_decl_tenant_iso_upd
+        BEFORE UPDATE ON reviewer_coi_declarations
+        BEGIN
+            SELECT RAISE(ABORT, 'TENANT_ISOLATION_VIOLATION')
+            WHERE NOT EXISTS (
+                SELECT 1 FROM users WHERE id = NEW.student_id AND tenant_id = NEW.tenant_id
+            ) OR NOT EXISTS (
+                SELECT 1 FROM users WHERE id = NEW.reviewer_id AND tenant_id = NEW.tenant_id
+            ) OR (
+                NEW.reassigned_to_reviewer_id IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM users WHERE id = NEW.reassigned_to_reviewer_id AND tenant_id = NEW.tenant_id
+                )
+            ) OR (
+                NEW.decided_by IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM users WHERE id = NEW.decided_by AND tenant_id = NEW.tenant_id
+                )
+            ) OR NOT (
+                (NEW.target_type = 'evidence' AND EXISTS (
+                    SELECT 1 FROM evidence e WHERE e.id = NEW.target_id AND e.tenant_id = NEW.tenant_id AND e.user_id = NEW.student_id
+                )) OR (NEW.target_type = 'mock' AND EXISTS (
+                    SELECT 1 FROM mocks m WHERE m.id = NEW.target_id AND m.tenant_id = NEW.tenant_id AND m.user_id = NEW.student_id
+                ))
+            );
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "001_legacy_baseline", _migration_001_legacy_baseline),
     (2, "002_production_hardening_and_triggers", _migration_002_production_hardening),
@@ -1244,6 +1372,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (6, "006_skill_gap_closure_and_decision_history", _migration_006_skill_gap_closure_and_decision_history),
     (7, "007_placement_orchestration_engine", _migration_007_placement_orchestration_engine),
     (8, "008_security_audit_and_ops_hardening", _migration_008_security_audit_and_ops_hardening),
+    (9, "009_concurrency_and_reviewer_coi", _migration_009_concurrency_and_reviewer_coi),
 ]
 
 

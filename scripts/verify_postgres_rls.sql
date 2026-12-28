@@ -79,6 +79,13 @@ VALUES
     (9851, 9101, 9202, 'POST:/api/evidence', 'rls-seed-key-1', 'abc', 200, '{"ok":true}'::jsonb),
     (9852, 9102, 9203, 'POST:/api/evidence', 'rls-seed-key-2', 'def', 200, '{"ok":true}'::jsonb);
 
+INSERT INTO reviewer_coi_declarations (
+    id, tenant_id, target_type, target_id, student_id, reviewer_id,
+    declaration_status, conflict_reason_code, rationale
+)
+VALUES
+    (9901, 9101, 'evidence', 9401, 9202, 9201, 'conflict_declared', 'mentor_or_supervisor', 'Confidential synthetic COI rationale');
+
 -- 2. Switch to non-superuser NOBYPASSRLS application role
 SET LOCAL ROLE skillgraph_app;
 
@@ -209,11 +216,24 @@ $$;
 DO $$
 DECLARE
     cnt_idemp INTEGER;
+    cnt_coi INTEGER;
 BEGIN
     SELECT count(*) INTO cnt_idemp FROM skillgraph.idempotency_records;
+    SELECT count(*) INTO cnt_coi FROM skillgraph.reviewer_coi_declarations;
     IF cnt_idemp <> 1 THEN
         RAISE EXCEPTION 'TENANT_9101_IDEMPOTENCY_ISOLATION_FAIL: expected 1 row, got %', cnt_idemp;
     END IF;
+    IF cnt_coi <> 1 THEN
+        RAISE EXCEPTION 'TENANT_9101_COI_ISOLATION_FAIL: expected 1 row, got %', cnt_coi;
+    END IF;
+    INSERT INTO skillgraph.reviewer_coi_declarations (
+        tenant_id, target_type, target_id, student_id, reviewer_id, declaration_status, conflict_reason_code
+    ) VALUES (
+        9101, 'evidence', 9401, 9202, 9202, 'conflict_declared', 'self_review'
+    );
+    RAISE EXCEPTION 'COI_SELF_REVIEW_CHECK_FAIL: self-review COI insert succeeded unexpectedly';
+EXCEPTION WHEN check_violation THEN
+    NULL; -- expected CHECK (reviewer_id <> student_id)
 END
 $$;
 

@@ -414,6 +414,75 @@ async function main() {
     await clickSelector(cdp, 'form[data-form="evidence"] button[type="submit"]');
     await delay(400);
 
+    // Check Overview notifications panel & navigation link (wait specifically for overview's goto button)
+    await clickSelector(cdp, 'nav.nav button[data-nav="overview"]');
+    await waitForSelector(cdp, 'button[data-action="goto"][data-target="profile"]');
+    const hasNotifGoto = await cdp.eval(`Boolean(document.body.innerText.includes('Action alerts & expiring checks') && document.querySelector('button[data-action="goto"][data-target]'))`);
+    if (!hasNotifGoto) throw new Error('Expected notifications panel & navigation button on student overview');
+    await clickSelector(cdp, 'button[data-action="goto"][data-target="profile"]');
+    await waitForSelector(cdp, 'form[data-form="evidence"]');
+
+    // Switch role-scoped practice track & submit a reflection so Officer gets a live mock notification
+    await clickSelector(cdp, 'nav.nav button[data-nav="mock"]');
+    await waitForSelector(cdp, 'form[data-form="set-mock-role"]');
+    await setValue(cdp, 'form[data-form="set-mock-role"] select[name="mock_role"]', 'fullstack');
+    await clickSelector(cdp, 'form[data-form="set-mock-role"] button[type="submit"]');
+    await delay(400);
+    for (let i = 0; i < 6; i++) {
+      await clickSelector(cdp, 'button[data-action="quiz-next"]');
+      await delay(120);
+    }
+    const mockTrackText = await cdp.eval(`document.body.innerText`);
+    if (!mockTrackText.includes('X-CSRF-Token')) {
+      throw new Error('Role-scoped fullstack practice bank question did not load');
+    }
+    a11yAudits.push(await runA11yAudit(cdp, 'student_mock_fullstack_desktop'));
+    await setValue(cdp, 'form[data-form="mock"] textarea[name="interview_reflection"]', 'I would isolate state mutations behind CSRF tokens and idempotent handlers.');
+    await clickSelector(cdp, 'form[data-form="mock"] button[type="submit"]');
+    await waitForSelector(cdp, '#mock-result .alert');
+
+    // Check Privacy notice & consent history visibility
+    await clickSelector(cdp, 'nav.nav button[data-nav="privacy"]');
+    await waitForSelector(cdp, 'form[data-form="consent"]');
+    await cdp.eval(`(() => {
+      const cb = document.querySelector('form[data-form="consent"] input[name="share_with_recruiters"]');
+      if (cb && !cb.checked) cb.checked = true;
+    })()`);
+    await clickSelector(cdp, 'form[data-form="consent"] button[type="submit"]');
+    await delay(400);
+    const privacyText = await cdp.eval(`document.body.innerText`);
+    if (!privacyText.includes('Immutable consent history') || !privacyText.includes('recruiter_share')) {
+      throw new Error('Consent history or privacy notice missing on Consent & privacy view');
+    }
+    a11yAudits.push(await runA11yAudit(cdp, 'student_privacy_desktop'));
+
+    // Create secondary API session, view Account & security, revoke session in UI, verify 401 on revoked session
+    const secondLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'rahul@northstar.demo', password: 'DemoPass123!' }),
+    });
+    if (!secondLogin.ok) throw new Error(`Secondary login failed: ${secondLogin.status}`);
+    const rawCookie = secondLogin.headers.get('set-cookie') || '';
+    const sessionCookie = rawCookie.split(';')[0];
+    const preCheck = await fetch(`${baseUrl}/api/me`, { headers: { Cookie: sessionCookie } });
+    if (preCheck.status !== 200) throw new Error(`Expected active secondary session 200, got ${preCheck.status}`);
+
+    await clickSelector(cdp, 'nav.nav button[data-nav="security"]');
+    await waitForSelector(cdp, 'button[data-action="revoke-session"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'student_security_desktop'));
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await delay(150);
+    a11yAudits.push(await runA11yAudit(cdp, 'student_security_mobile'));
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    await clickSelector(cdp, 'button[data-action="revoke-session"]');
+    await delay(400);
+    const postRevoke = await fetch(`${baseUrl}/api/me`, { headers: { Cookie: sessionCookie } });
+    if (postRevoke.status !== 401) {
+      throw new Error(`Expected revoked session to return 401, got ${postRevoke.status}`);
+    }
+
     // Check Opportunities & Skill Gaps
     await clickSelector(cdp, 'nav.nav button[data-nav="jobs"]');
     await waitForSelector(cdp, 'form[data-form="filter-jobs"]');
@@ -444,28 +513,112 @@ async function main() {
     await delay(400);
     const errorBannerText = await cdp.eval(`document.querySelector('#toast')?.innerText?.trim() || ''`);
 
-    // 2. Officer workflow
+    // 2. Reviewer workflow: COI declaration & blocked-review UI
+    await clickSelector(cdp, 'button.account[data-email="reviewer@northstar.demo"]');
+    await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
+    await waitForSelector(cdp, 'nav.nav');
+    await clickSelector(cdp, 'nav.nav button[data-nav="reviews"]');
+    await waitForSelector(cdp, 'form[data-form="declare-coi"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'reviewer_reviews_desktop'));
+
+    const coiSecretNote = 'Synthetic faculty supervision conflict test';
+    await setValue(cdp, 'form[data-form="declare-coi"] input[name="rationale"]', coiSecretNote);
+    await clickSelector(cdp, 'form[data-form="declare-coi"] button[type="submit"]');
+    await delay(450);
+    const reviewerBodyAfterCoi = await cdp.eval(`document.body.innerText`);
+    if (!reviewerBodyAfterCoi.includes('Assessment blocked by Reviewer COI state')) {
+      throw new Error('Expected COI declaration to block review form in Reviewer UI');
+    }
+    a11yAudits.push(await runA11yAudit(cdp, 'reviewer_coi_blocked_desktop'));
+
+    await clickSelector(cdp, 'nav.nav button[data-nav="mock-reviews"]');
+    await waitForSelector(cdp, '#main-content h1');
+    a11yAudits.push(await runA11yAudit(cdp, 'reviewer_mock_reviews_desktop'));
+
+    await clickSelector(cdp, 'button[data-action="logout"]');
+    await waitForSelector(cdp, 'form[data-form="login"]');
+
+    // 3. Officer workflow: notification nav, reviews, concurrency conflict UI (412), COI reassignment, audit checkpoint download
     await clickSelector(cdp, 'button.account[data-email="officer@northstar.demo"]');
     await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
     await waitForSelector(cdp, 'nav.nav');
+    await waitForSelector(cdp, 'button[data-action="goto"][data-target="mock-reviews"]');
     a11yAudits.push(await runA11yAudit(cdp, 'officer_overview_desktop'));
+    await clickSelector(cdp, 'button[data-action="goto"][data-target="mock-reviews"]');
+    await waitForSelector(cdp, 'form[data-form="mock-review"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_mock_reviews_desktop'));
 
     await clickSelector(cdp, 'nav.nav button[data-nav="reviews"]');
     await waitForSelector(cdp, 'form[data-form="filter-reviews"]');
     a11yAudits.push(await runA11yAudit(cdp, 'officer_reviews_desktop'));
 
+    // Drives view + stale-write concurrency conflict (412 Precondition Failed in UI)
     await clickSelector(cdp, 'nav.nav button[data-nav="drives"]');
-    await waitForSelector(cdp, 'form[data-form="create-job"]');
+    await waitForSelector(cdp, 'form[data-form="rules"][data-id="1"]');
     a11yAudits.push(await runA11yAudit(cdp, 'officer_drives_desktop'));
 
+    const offLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'officer@northstar.demo', password: 'DemoPass123!' }),
+    });
+    const offBody = await offLogin.json();
+    const offCookie = (offLogin.headers.get('set-cookie') || '').split(';')[0];
+    const bumpRuleRes = await fetch(`${baseUrl}/api/jobs/1/rules`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: offCookie,
+        'X-CSRF-Token': offBody.csrf_token,
+        'If-Match': '"1"',
+      },
+      body: JSON.stringify({ min_cgpa: 7.1, max_backlogs: 0, required_skills: ['Python', 'SQL', 'REST APIs'] }),
+    });
+    if (bumpRuleRes.status !== 200) throw new Error(`Concurrent rule bump failed: ${bumpRuleRes.status}`);
+
+    // Now submit stale browser form still holding expected_rule_version=1
+    await setValue(cdp, 'form[data-form="rules"][data-id="1"] input[name="min_cgpa"]', '7.3');
+    await clickSelector(cdp, 'form[data-form="rules"][data-id="1"] button[type="submit"]');
+    let conflictToast = '';
+    const toastDeadline = Date.now() + 5000;
+    while (Date.now() < toastDeadline) {
+      conflictToast = await cdp.eval(`document.querySelector('#toast')?.textContent?.trim() || ''`);
+      if (conflictToast.includes('Precondition failed') || conflictToast.includes('stale')) break;
+      await delay(100);
+    }
+    if (!conflictToast.includes('Precondition failed') && !conflictToast.includes('stale')) {
+      throw new Error(`Expected 412 stale version feedback in toast, got: ${conflictToast}`);
+    }
+
+    // Applications view + COI reassignment queue (Desktop + Mobile)
     await clickSelector(cdp, 'nav.nav button[data-nav="applications"]');
-    await waitForSelector(cdp, 'form[data-form="filter-officer-apps"]');
+    await waitForSelector(cdp, 'form[data-form="reassign-coi"]');
     a11yAudits.push(await runA11yAudit(cdp, 'officer_applications_desktop'));
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await delay(150);
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_applications_mobile'));
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    // Reassign COI item to Dr. Meera Rao (id 3)
+    await setValue(cdp, 'form[data-form="reassign-coi"] select[name="reassigned_to_reviewer_id"]', '3');
+    await clickSelector(cdp, 'form[data-form="reassign-coi"] button[type="submit"]');
+    await delay(450);
+
+    // Governance audit view + Audit checkpoint download
+    await clickSelector(cdp, 'nav.nav button[data-nav="audit"]');
+    await waitForSelector(cdp, 'button[data-action="export-audit-checkpoint"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_audit_desktop'));
+    await clickSelector(cdp, 'button[data-action="export-audit-checkpoint"]');
+    await delay(400);
+    const checkpointToast = await cdp.eval(`document.querySelector('#toast')?.innerText?.trim() || ''`);
+    if (!checkpointToast.includes('Signed audit checkpoint downloaded')) {
+      throw new Error(`Audit checkpoint download toast missing: ${checkpointToast}`);
+    }
 
     await clickSelector(cdp, 'button[data-action="logout"]');
     await waitForSelector(cdp, 'form[data-form="login"]');
 
-    // 3. Recruiter workflow & privacy boundary check
+    // 4. Recruiter workflow & strict privacy / COI non-disclosure check
     await clickSelector(cdp, 'button.account[data-email="recruiter@northstar.demo"]');
     await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
     await waitForSelector(cdp, 'nav.nav');
@@ -473,7 +626,7 @@ async function main() {
     await waitForSelector(cdp, 'form[data-form="filter-candidates"]');
     a11yAudits.push(await runA11yAudit(cdp, 'recruiter_candidates_desktop'));
     const recruiterText = await cdp.eval(`document.body.innerText`);
-    const privacyLeaks = ['internal_notes', 'compensation_summary', 'verified_by', 'officer@northstar.demo'].filter((tok) =>
+    const privacyLeaks = ['internal_notes', 'compensation_summary', 'verified_by', 'officer@northstar.demo', coiSecretNote].filter((tok) =>
       recruiterText.includes(tok)
     );
 
@@ -485,13 +638,22 @@ async function main() {
         cdp.failedRequests.length === 0 &&
         privacyLeaks.length === 0 &&
         a11yIssues.length === 0 &&
-        errorBannerText.length > 0
+        errorBannerText.length > 0 &&
+        conflictToast.length > 0 &&
+        checkpointToast.length > 0
           ? 'PASS'
           : 'FAIL',
       chrome_version: chromeBin,
       executed_at: new Date().toISOString(),
       journeys: {
         student_login_evidence_jobs_gaps_logout: true,
+        student_overview_notifications_navigation: hasNotifGoto,
+        student_role_scoped_practice_track_switch: true,
+        student_privacy_notice_and_consent_history: true,
+        student_account_security_and_session_revocation_401: true,
+        reviewer_coi_declaration_blocked_and_officer_reassign: true,
+        officer_concurrency_412_conflict_feedback: conflictToast,
+        officer_audit_checkpoint_download: checkpointToast,
         officer_review_and_operations: true,
         recruiter_privacy_boundary: true,
         invalid_login_error_banner: errorBannerText,

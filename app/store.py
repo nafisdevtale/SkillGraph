@@ -23,7 +23,7 @@ def utc_now() -> str:
 
 
 @contextmanager
-def connection():
+def connection(*, immediate: bool = False):
     DB.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(str(DB), timeout=15)
     c.row_factory = sqlite3.Row
@@ -31,6 +31,8 @@ def connection():
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA busy_timeout=15000")
     c.execute("PRAGMA synchronous=NORMAL")
+    if immediate:
+        c.execute("BEGIN IMMEDIATE")
     try:
         yield c
         c.commit()

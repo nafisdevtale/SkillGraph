@@ -199,6 +199,267 @@ def _audit_for_actor(c, role: str, tenant_id: int, actor_id: int, action: str, d
         log_event(c, tenant_id, actor_id, action, data)
 
 
+class _ConcurrencyConflict(Exception):
+    def __init__(
+        self,
+        status_code: int,
+        failure_code: str,
+        detail: str,
+        resource_type: str,
+        resource_id: int,
+        current_version: int | None = None,
+    ):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.failure_code = failure_code
+        self.detail = detail
+        self.resource_type = resource_type
+        self.resource_id = resource_id
+        self.current_version = current_version
+
+
+class _CoiViolation(Exception):
+    def __init__(
+        self,
+        status_code: int,
+        failure_code: str,
+        detail: str,
+        target_type: str,
+        target_id: int,
+        reason_code: str,
+    ):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.failure_code = failure_code
+        self.detail = detail
+        self.target_type = target_type
+        self.target_id = target_id
+        self.reason_code = reason_code
+
+
+def _parse_if_match_version(if_match: str | None) -> int | None:
+    if if_match is None:
+        return None
+    raw = if_match.strip()
+    if not raw or raw == "*":
+        raise ValueError("Invalid If-Match version precondition")
+    m = re.fullmatch(r'(?:[Ww]/)?"?(\d+)"?', raw)
+    if not m:
+        raise ValueError("Invalid If-Match version precondition")
+    ver = int(m.group(1))
+    if ver < 1:
+        raise ValueError("Invalid If-Match version precondition")
+    return ver
+
+
+def _resolve_expected_version(
+    if_match: str | None,
+    expected_version: int | None,
+    *,
+    operation: str,
+    u: dict,
+) -> int | None:
+    try:
+        hdr_ver = _parse_if_match_version(if_match)
+    except ValueError as exc:
+        log_security_failure(
+            tenant_id=u["tenant_id"],
+            actor_id=u["id"],
+            operation=operation,
+            failure_code="CONCURRENCY_BAD_PRECONDITION",
+            http_status=400,
+            detail=str(exc),
+        )
+        raise HTTPException(400, str(exc))
+    if hdr_ver is not None and expected_version is not None and hdr_ver != expected_version:
+        log_security_failure(
+            tenant_id=u["tenant_id"],
+            actor_id=u["id"],
+            operation=operation,
+            failure_code="CONCURRENCY_PRECONDITION_CONFLICT",
+            http_status=400,
+            detail="If-Match header disagrees with expected_version field",
+        )
+        raise HTTPException(400, "Conflicting If-Match header and expected_version value")
+    return hdr_ver if hdr_ver is not None else expected_version
+
+
+def _record_concurrency_conflict(
+    *,
+    u: dict,
+    operation: str,
+    status_code: int,
+    failure_code: str,
+    detail: str,
+    resource_type: str,
+    resource_id: int,
+    expected_version: int | None = None,
+    current_version: int | None = None,
+) -> None:
+    log_security_failure(
+        tenant_id=u["tenant_id"],
+        actor_id=u["id"],
+        operation=operation,
+        failure_code=failure_code,
+        http_status=status_code,
+        detail=detail,
+    )
+    with connection() as ac:
+        log_event(
+            ac,
+            u["tenant_id"],
+            u["id"],
+            "concurrency.conflict_blocked",
+            {
+                "operation": operation,
+                "resource_type": resource_type,
+                "resource_id": resource_id,
+                "http_status": status_code,
+                "expected_version": expected_version,
+                "current_version": current_version,
+            },
+        )
+
+
+def _enforce_version_match(
+    *,
+    expected_ver: int | None,
+    current_ver: int,
+    resource_type: str,
+    resource_id: int,
+    operation: str,
+    u: dict,
+) -> None:
+    if expected_ver is not None and int(current_ver) != int(expected_ver):
+        detail = f"Precondition failed: stale {resource_type}#{resource_id} version {expected_ver}; current version is {int(current_ver)}"
+        raise _ConcurrencyConflict(
+            412,
+            "STALE_WRITE_PRECONDITION_FAILED",
+            detail,
+            resource_type,
+            resource_id,
+            current_version=int(current_ver),
+        )
+
+
+def _assert_atomic_update(
+    cur,
+    *,
+    precondition_supplied: bool,
+    resource_type: str,
+    resource_id: int,
+) -> None:
+    if cur.rowcount == 1:
+        return
+    status = 412 if precondition_supplied else 409
+    code = "STALE_WRITE_PRECONDITION_FAILED" if precondition_supplied else "CONCURRENCY_RACE_CONFLICT"
+    raise _ConcurrencyConflict(
+        status,
+        code,
+        f"Concurrent modification detected on {resource_type}#{resource_id}; reload latest version and retry",
+        resource_type,
+        resource_id,
+    )
+
+
+def _set_etag(response: Response | None, version: int) -> None:
+    if response is not None:
+        response.headers["ETag"] = f'"{int(version)}"'
+
+
+def _enforce_and_record_reviewer_coi(
+    c,
+    *,
+    target_type: Literal["evidence", "mock"],
+    target_id: int,
+    student_id: int,
+    reviewer_user: dict,
+    coi_attestation: str | None,
+    operation: str,
+) -> dict:
+    """Enforce server-side Reviewer COI checks across evidence and mock assessments."""
+    uid = int(reviewer_user["id"])
+    tid = int(reviewer_user["tenant_id"])
+    if int(student_id) == uid:
+        raise _CoiViolation(
+            403,
+            "COI_SELF_REVIEW_BLOCKED",
+            "Self-review is prohibited",
+            target_type,
+            target_id,
+            "self_review",
+        )
+
+    rows = [
+        as_dict(r)
+        for r in c.execute(
+            "SELECT * FROM reviewer_coi_declarations WHERE tenant_id=? AND target_type=? AND target_id=? ORDER BY id ASC",
+            (tid, target_type, target_id),
+        ).fetchall()
+    ]
+    mine = next((r for r in rows if int(r["reviewer_id"]) == uid), None)
+
+    def _fail_coi(status_code: int, code: str, msg: str, reason_code: str) -> None:
+        raise _CoiViolation(status_code, code, msg, target_type, target_id, reason_code)
+
+    if mine:
+        st = mine["declaration_status"]
+        if mine["conflict_reason_code"] == "unresolved_policy":
+            _fail_coi(
+                403,
+                "COI_UNRESOLVED_POLICY_BLOCKED",
+                "Unresolved institutional COI policy prohibits reviewing this item",
+                "unresolved_policy",
+            )
+        if st in ("conflict_declared", "review_declined", "reassigned_pending", "reassigned"):
+            _fail_coi(
+                403,
+                "COI_REVIEW_BLOCKED",
+                f"Reviewer COI declaration ({st}) prohibits reviewing this {target_type}",
+                st,
+            )
+
+    if any(r["declaration_status"] == "reassigned_pending" for r in rows):
+        _fail_coi(
+            409,
+            "COI_REASSIGNMENT_PENDING",
+            f"Assessment of {target_type}#{target_id} is paused pending explicit COI reassignment",
+            "reassigned_pending",
+        )
+
+    active_reassignments = [
+        r for r in rows if r["declaration_status"] == "reassigned" and r["reassigned_to_reviewer_id"] is not None
+    ]
+    if active_reassignments:
+        allowed_ids = {int(r["reassigned_to_reviewer_id"]) for r in active_reassignments}
+        if uid not in allowed_ids:
+            _fail_coi(
+                403,
+                "COI_ASSIGNED_TO_OTHER_REVIEWER",
+                f"Review of {target_type}#{target_id} has been reassigned to another assessor",
+                "reassigned_exclusivity",
+            )
+
+    now = utc_now()
+    if coi_attestation == "no_known_conflict" and mine is None:
+        c.execute(
+            """
+            INSERT INTO reviewer_coi_declarations(
+                tenant_id, target_type, target_id, student_id, reviewer_id,
+                declaration_status, conflict_reason_code, rationale, policy_version,
+                row_version, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'no_known_conflict', 'none', '', 'institutional_baseline_v1', 1, ?, ?)
+            """,
+            (tid, target_type, target_id, int(student_id), uid, now, now),
+        )
+        return {"coi_status": "no_known_conflict", "policy_version": "institutional_baseline_v1"}
+
+    return {
+        "coi_status": mine["declaration_status"] if mine else "no_conflict_on_file",
+        "policy_version": mine["policy_version"] if mine else "institutional_baseline_v1",
+    }
+
+
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     cl_raw = request.headers.get("Content-Length")
     if cl_raw is not None:
@@ -675,6 +936,30 @@ class VerifyInput(BaseModel):
     ] = "practical_competency_v1"
     validity_days: int = Field(default=365, ge=30, le=730)
     reverification_note: str = Field(default="", max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
+    coi_attestation: Literal["no_known_conflict"] | None = None
+
+
+class CoiDeclarationInput(BaseModel):
+    target_type: Literal["evidence", "mock"]
+    target_id: int = Field(ge=1)
+    declaration_status: Literal["no_known_conflict", "conflict_declared", "review_declined"]
+    conflict_reason_code: Literal[
+        "none",
+        "personal_or_family",
+        "mentor_or_supervisor",
+        "department_policy",
+        "other_declared",
+        "unresolved_policy",
+    ] = "none"
+    rationale: str = Field(default="", max_length=1000)
+
+
+class CoiReassignInput(BaseModel):
+    action: Literal["reassign", "mark_pending"] = "reassign"
+    reassigned_to_reviewer_id: int | None = Field(default=None, ge=1)
+    note: str = Field(min_length=6, max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class LearningActionCreateInput(BaseModel):
@@ -717,6 +1002,7 @@ class RecalculateEligibilityInput(BaseModel):
 class AppealDecisionInput(BaseModel):
     state: Literal["resolved", "rejected"]
     note: str = Field(min_length=12, max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class ConsentInput(BaseModel):
@@ -757,6 +1043,7 @@ class JobInput(BaseModel):
 
 class JobStateInput(BaseModel):
     state: Literal["upcoming", "open", "closed", "completed"]
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class RuleInput(BaseModel):
@@ -768,6 +1055,8 @@ class RuleInput(BaseModel):
     required_skill_levels: dict[str, Literal["verified", "proficient", "advanced"]] | None = None
     application_open_date: str | None = None
     application_close_date: str | None = None
+    expected_version: int | None = Field(default=None, ge=1)
+    expected_rule_version: int | None = Field(default=None, ge=1)
 
 
 class StageTransitionInput(BaseModel):
@@ -781,6 +1070,7 @@ class StageTransitionInput(BaseModel):
     ]
     student_visible_note: str = Field(min_length=6, max_length=500)
     internal_note: str = Field(default="", max_length=1000)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class ScheduleCreateInput(BaseModel):
@@ -795,6 +1085,7 @@ class ScheduleUpdateInput(BaseModel):
     scheduled_at: str | None = Field(default=None, max_length=64)
     location_or_link: str | None = Field(default=None, max_length=300)
     reason: str = Field(default="", max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class OfferCreateInput(BaseModel):
@@ -806,15 +1097,18 @@ class OfferCreateInput(BaseModel):
 class OfferRespondInput(BaseModel):
     decision: Literal["accept", "decline"]
     note: str = Field(default="", max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class OfferVerifyOutcomeInput(BaseModel):
     note: str = Field(min_length=6, max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class OfferCorrectionInput(BaseModel):
     new_offer_status: Literal["withdrawn_by_officer", "superseded"]
     reason: str = Field(min_length=12, max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class AppealInput(BaseModel):
@@ -824,6 +1118,7 @@ class AppealInput(BaseModel):
 class DecisionInput(BaseModel):
     decision: Literal["approved", "rejected"]
     note: str = Field(min_length=8, max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class MockInput(BaseModel):
@@ -835,6 +1130,7 @@ class MockInput(BaseModel):
 class MockReviewInput(BaseModel):
     feedback: str = Field(min_length=12, max_length=1000)
     readiness_rating: int = Field(ge=1, le=4)
+    coi_attestation: Literal["no_known_conflict"] | None = None
 
 
 class LearningProgressInput(BaseModel):
@@ -1896,8 +2192,33 @@ def evidence_review_queue(
             ):
                 ad = as_dict(att)
                 att_by_ev.setdefault(ad["evidence_id"], []).append(ad)
+            coi_by_ev: dict[int, list[dict]] = {}
+            for cr in c.execute(
+                f"SELECT d.id, d.target_id, d.reviewer_id, d.declaration_status, d.conflict_reason_code, "
+                f"d.reassigned_to_reviewer_id, d.row_version, r2.name AS reassigned_to_name "
+                f"FROM reviewer_coi_declarations d "
+                f"LEFT JOIN users r2 ON r2.id = d.reassigned_to_reviewer_id AND r2.tenant_id = d.tenant_id "
+                f"WHERE d.tenant_id=? AND d.target_type='evidence' AND d.target_id IN ({placeholders}) "
+                f"ORDER BY d.id ASC",
+                [u["tenant_id"], *ev_ids],
+            ):
+                coi_by_ev.setdefault(cr["target_id"], []).append(as_dict(cr))
+        else:
+            coi_by_ev = {}
         for r in rows:
             r["attachments"] = att_by_ev.get(r["id"], [])
+            decls = coi_by_ev.get(r["id"], [])
+            mine = next((d for d in decls if int(d["reviewer_id"]) == u["id"]), None)
+            reassigned = next((d for d in reversed(decls) if d["declaration_status"] == "reassigned"), None)
+            pending_re = next((d for d in decls if d["declaration_status"] in ("conflict_declared", "review_declined", "reassigned_pending")), None)
+            r["my_coi_status"] = mine["declaration_status"] if mine else None
+            r["coi_reassignment_status"] = (
+                "reassigned" if reassigned
+                else "reassigned_pending" if pending_re
+                else (mine["declaration_status"] if mine else "unattested")
+            )
+            r["reassigned_to_reviewer_id"] = reassigned["reassigned_to_reviewer_id"] if reassigned else None
+            r["reassigned_to_name"] = reassigned["reassigned_to_name"] if reassigned else None
     return rows
 
 
@@ -2083,109 +2404,175 @@ def download_attachment(evidence_id: int, att_id: int, u=Depends(principal)):
 def review_evidence(
     evidence_id: int,
     body: VerifyInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     u=Depends(principal),
 ):
     role_check(u, "reviewer", "officer", "college_admin")
-    with connection() as c:
-        idem_clean, idem_hash, cached = _check_idempotency(
-            c, u["tenant_id"], u["id"], f"POST:/api/evidence/{evidence_id}/review", idempotency_key,
-            body.model_dump(),
-        )
-        if cached is not None:
-            return cached
-        r = c.execute(
-            "SELECT * FROM evidence WHERE id=? AND tenant_id=?",
-            (evidence_id, u["tenant_id"]),
-        ).fetchone()
-        if not r:
-            raise HTTPException(404, "Evidence not found")
-        if r["user_id"] == u["id"]:
-            raise HTTPException(403, "Self-verification is prohibited")
-        if r["status"] != "submitted":
-            raise HTTPException(409, "Evidence has already been reviewed")
-        if body.decision == "verified" and min(
-            body.technical_understanding, body.independent_execution, body.validation
-        ) < 3:
-            raise HTTPException(
-                422,
-                "Each practical assessment rubric dimension must score at least 3/4 to verify competence",
+    op = f"POST:/api/evidence/{evidence_id}/review"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
+    try:
+        with connection(immediate=True) as c:
+            idem_clean, idem_hash, cached = _check_idempotency(
+                c, u["tenant_id"], u["id"], op, idempotency_key,
+                body.model_dump(),
             )
-        rubric = {
-            "technical_understanding": body.technical_understanding,
-            "independent_execution": body.independent_execution,
-            "validation": body.validation,
-        }
-        now_dt = datetime.now(timezone.utc)
-        now = now_dt.isoformat(timespec="seconds")
-        note_clean = body.note.strip()
-        note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
-        reverify_note = body.reverification_note.strip()
-        validity_days = body.validity_days if body.decision == "verified" else None
-        expires = (
-            (now_dt + timedelta(days=body.validity_days)).isoformat(timespec="seconds")
-            if body.decision == "verified"
-            else None
-        )
-        c.execute(
-            "UPDATE evidence SET status=?, verified_by=?, verified_at=?, expires_at=?, review_note=?, "
-            "verification_method=?, rubric_json=?, rubric_code=?, validity_days=?, reverification_note=? "
-            "WHERE id=? AND tenant_id=?",
-            (
-                body.decision,
-                u["id"],
-                now,
-                expires,
-                note_clean,
-                body.method,
-                json.dumps(rubric),
-                body.rubric_code,
-                validity_days,
-                reverify_note,
-                evidence_id,
+            if cached is not None:
+                return cached
+            r = c.execute(
+                "SELECT * FROM evidence WHERE id=? AND tenant_id=?",
+                (evidence_id, u["tenant_id"]),
+            ).fetchone()
+            if not r:
+                raise HTTPException(404, "Evidence not found")
+            current_ver = int(r["row_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="evidence",
+                resource_id=evidence_id,
+                operation=op,
+                u=u,
+            )
+            coi_meta = _enforce_and_record_reviewer_coi(
+                c,
+                target_type="evidence",
+                target_id=evidence_id,
+                student_id=int(r["user_id"]),
+                reviewer_user=u,
+                coi_attestation=body.coi_attestation,
+                operation=op,
+            )
+            if r["status"] != "submitted":
+                raise HTTPException(409, "Evidence has already been reviewed")
+            if body.decision == "verified" and min(
+                body.technical_understanding, body.independent_execution, body.validation
+            ) < 3:
+                raise HTTPException(
+                    422,
+                    "Each practical assessment rubric dimension must score at least 3/4 to verify competence",
+                )
+            rubric = {
+                "technical_understanding": body.technical_understanding,
+                "independent_execution": body.independent_execution,
+                "validation": body.validation,
+            }
+            now_dt = datetime.now(timezone.utc)
+            now = now_dt.isoformat(timespec="seconds")
+            note_clean = body.note.strip()
+            note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
+            reverify_note = body.reverification_note.strip()
+            validity_days = body.validity_days if body.decision == "verified" else None
+            expires = (
+                (now_dt + timedelta(days=body.validity_days)).isoformat(timespec="seconds")
+                if body.decision == "verified"
+                else None
+            )
+            upd = c.execute(
+                "UPDATE evidence SET status=?, verified_by=?, verified_at=?, expires_at=?, review_note=?, "
+                "verification_method=?, rubric_json=?, rubric_code=?, validity_days=?, reverification_note=?, "
+                "row_version=row_version+1 "
+                "WHERE id=? AND tenant_id=? AND status='submitted' AND row_version=?",
+                (
+                    body.decision,
+                    u["id"],
+                    now,
+                    expires,
+                    note_clean,
+                    body.method,
+                    json.dumps(rubric),
+                    body.rubric_code,
+                    validity_days,
+                    reverify_note,
+                    evidence_id,
+                    u["tenant_id"],
+                    current_ver,
+                ),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="evidence",
+                resource_id=evidence_id,
+            )
+            new_ver = current_ver + 1
+            log_event(
+                c,
                 u["tenant_id"],
-            ),
-        )
-        log_event(
-            c,
-            u["tenant_id"],
-            u["id"],
-            "evidence.review",
-            {
-                "evidence_id": evidence_id,
-                "decision": body.decision,
-                "method": body.method,
+                u["id"],
+                "evidence.review",
+                {
+                    "evidence_id": evidence_id,
+                    "decision": body.decision,
+                    "method": body.method,
+                    "rubric_code": body.rubric_code,
+                    "rubric": rubric,
+                    "validity_days": validity_days,
+                    "coi_status": coi_meta["coi_status"],
+                    "coi_policy_version": coi_meta["policy_version"],
+                    "row_version": new_ver,
+                    "note_sha256": note_sha256,
+                    "note_len": len(note_clean),
+                },
+            )
+            eligibility_updates = _recalculate_for_student(
+                c,
+                u["tenant_id"],
+                r["user_id"],
+                u["id"],
+                trigger_event="evidence_verified" if body.decision == "verified" else "evidence_rejected",
+                trigger_ref_id=evidence_id,
+                skill_filter=r["skill"],
+                record_unchanged=True,
+            )
+            resp_body = {
+                "id": evidence_id,
+                "status": body.decision,
                 "rubric_code": body.rubric_code,
-                "rubric": rubric,
                 "validity_days": validity_days,
-                "note_sha256": note_sha256,
-                "note_len": len(note_clean),
-            },
+                "expires_at": expires,
+                "row_version": new_ver,
+                "coi_status": coi_meta["coi_status"],
+                "eligibility_updates": eligibility_updates,
+                "note": "Reviewer-attested competency outcome; original authorship not automatically established",
+            }
+            _save_idempotency(
+                c, u["tenant_id"], u["id"], op,
+                idem_clean, idem_hash, 200, resp_body,
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
+            current_version=exc.current_version,
         )
-        eligibility_updates = _recalculate_for_student(
-            c,
-            u["tenant_id"],
-            r["user_id"],
-            u["id"],
-            trigger_event="evidence_verified" if body.decision == "verified" else "evidence_rejected",
-            trigger_ref_id=evidence_id,
-            skill_filter=r["skill"],
-            record_unchanged=True,
+        raise HTTPException(exc.status_code, exc.detail)
+    except _CoiViolation as exc:
+        log_security_failure(
+            tenant_id=u["tenant_id"],
+            actor_id=u["id"],
+            operation=op,
+            failure_code=exc.failure_code,
+            http_status=exc.status_code,
+            detail=f"{exc.target_type}#{exc.target_id} blocked ({exc.reason_code})",
         )
-    resp_body = {
-        "id": evidence_id,
-        "status": body.decision,
-        "rubric_code": body.rubric_code,
-        "validity_days": validity_days,
-        "expires_at": expires,
-        "eligibility_updates": eligibility_updates,
-        "note": "Reviewer-attested competency outcome; original authorship not automatically established",
-    }
-    with connection() as c2:
-        _save_idempotency(
-            c2, u["tenant_id"], u["id"], f"POST:/api/evidence/{evidence_id}/review",
-            idem_clean, idem_hash, 200, resp_body,
-        )
+        with connection() as ac:
+            log_event(
+                ac,
+                u["tenant_id"],
+                u["id"],
+                "coi.review_blocked",
+                {"target_type": exc.target_type, "target_id": exc.target_id, "reason_code": exc.reason_code},
+            )
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
     return resp_body
 
 
@@ -2535,6 +2922,15 @@ def jobs(
     return out
 
 
+@app.get("/api/jobs/{job_id}")
+def get_job_detail(job_id: int, response: Response, u=Depends(principal)):
+    role_check(u, "student", "reviewer", "officer", "college_admin", "recruiter")
+    with connection() as c:
+        job = get_job(c, u, job_id)
+    _set_etag(response, int(job.get("rule_version") or 1))
+    return job
+
+
 def _validate_drive_dates_and_restrictions(
     date_text: str,
     open_date: str | None,
@@ -2755,22 +3151,67 @@ _DRIVE_STATE_TRANSITIONS: dict[str, set[str]] = {
 
 
 @app.patch("/api/jobs/{job_id}/state")
-def update_job_state(job_id: int, body: JobStateInput, u=Depends(principal)):
+def update_job_state(
+    job_id: int,
+    body: JobStateInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    u=Depends(principal),
+):
     role_check(u, "officer", "college_admin")
-    with connection() as c:
-        job = get_job(c, u, job_id)
-        current_state = job["state"]
-        if body.state == current_state:
-            return {"id": job_id, "state": current_state, "unchanged": True}
-        allowed = _DRIVE_STATE_TRANSITIONS.get(current_state, set())
-        if body.state not in allowed:
-            raise HTTPException(
-                409,
-                f"Invalid drive state transition from '{current_state}' to '{body.state}'",
+    op = f"PATCH:/api/jobs/{job_id}/state"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
+    try:
+        with connection(immediate=True) as c:
+            job = get_job(c, u, job_id)
+            current_ver = int(job.get("row_version") or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="job",
+                resource_id=job_id,
+                operation=op,
+                u=u,
             )
-        c.execute("UPDATE jobs SET state=? WHERE id=? AND tenant_id=?", (body.state, job_id, u["tenant_id"]))
-        log_event(c, u["tenant_id"], u["id"], "drive.state_changed", {"job_id": job_id, "previous_state": current_state, "state": body.state})
-    return {"id": job_id, "state": body.state}
+            current_state = job["state"]
+            if body.state == current_state:
+                _set_etag(response, current_ver)
+                return {"id": job_id, "state": current_state, "unchanged": True, "row_version": current_ver}
+            allowed = _DRIVE_STATE_TRANSITIONS.get(current_state, set())
+            if body.state not in allowed:
+                raise HTTPException(
+                    409,
+                    f"Invalid drive state transition from '{current_state}' to '{body.state}'",
+                )
+            upd = c.execute(
+                "UPDATE jobs SET state=?, row_version=row_version+1 WHERE id=? AND tenant_id=? AND state=? AND row_version=?",
+                (body.state, job_id, u["tenant_id"], current_state, current_ver),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="job",
+                resource_id=job_id,
+            )
+            new_ver = current_ver + 1
+            log_event(
+                c, u["tenant_id"], u["id"], "drive.state_changed",
+                {"job_id": job_id, "previous_state": current_state, "state": body.state, "row_version": new_ver},
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
+        )
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
+    return {"id": job_id, "state": body.state, "row_version": new_ver}
 
 
 TASKS = {
@@ -3788,64 +4229,106 @@ def upsert_learning_progress(body: LearningProgressInput, u=Depends(principal)):
 
 
 @app.put("/api/jobs/{job_id}/rules")
-def update_rules(job_id: int, body: RuleInput, u=Depends(principal)):
+def update_rules(
+    job_id: int,
+    body: RuleInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    u=Depends(principal),
+):
     role_check(u, "officer", "college_admin")
+    op = f"PUT:/api/jobs/{job_id}/rules"
+    if body.expected_rule_version is not None and body.expected_version is not None and body.expected_rule_version != body.expected_version:
+        raise HTTPException(400, "Conflicting expected_version and expected_rule_version values")
+    body_ver = body.expected_rule_version if body.expected_rule_version is not None else body.expected_version
+    expected_ver = _resolve_expected_version(if_match, body_ver, operation=op, u=u)
     skills = list(dict.fromkeys(_normalize_skill(x) for x in body.required_skills if x.strip()))
     if not skills:
         raise HTTPException(422, "At least one required skill is needed")
-    with connection() as c:
-        job = get_job(c, u, job_id)
-        if job["state"] in ("closed", "completed"):
-            raise HTTPException(409, "Cannot modify eligibility rules on a closed or completed drive")
-        # M5-DEF-03: Preserve omitted fields while allowing explicit empty lists/dicts/strings to clear restrictions.
-        if body.application_open_date is None:
-            open_in = job.get("application_open_date")
-        elif body.application_open_date.strip() == "":
-            open_in = None
-        else:
-            open_in = body.application_open_date.strip()
-        if body.application_close_date is None:
-            close_in = job.get("application_close_date")
-        elif body.application_close_date.strip() == "":
-            close_in = None
-        else:
-            close_in = body.application_close_date.strip()
+    try:
+        with connection(immediate=True) as c:
+            job = get_job(c, u, job_id)
+            current_rule_ver = int(job["rule_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_rule_ver,
+                resource_type="job_rules",
+                resource_id=job_id,
+                operation=op,
+                u=u,
+            )
+            if job["state"] in ("closed", "completed"):
+                raise HTTPException(409, "Cannot modify eligibility rules on a closed or completed drive")
+            # M5-DEF-03: Preserve omitted fields while allowing explicit empty lists/dicts/strings to clear restrictions.
+            if body.application_open_date is None:
+                open_in = job.get("application_open_date")
+            elif body.application_open_date.strip() == "":
+                open_in = None
+            else:
+                open_in = body.application_open_date.strip()
+            if body.application_close_date is None:
+                close_in = job.get("application_close_date")
+            elif body.application_close_date.strip() == "":
+                close_in = None
+            else:
+                close_in = body.application_close_date.strip()
 
-        _, open_val, close_val, clean_branches, clean_years, clean_levels = _validate_drive_dates_and_restrictions(
-            job["date_text"],
-            open_in,
-            close_in,
-            body.allowed_branches if body.allowed_branches is not None else job.get("allowed_branches", []),
-            body.allowed_graduation_years if body.allowed_graduation_years is not None else job.get("allowed_graduation_years", []),
-            skills,
-            body.required_skill_levels if body.required_skill_levels is not None else job.get("required_skill_levels", {}),
-        )
-        c.execute(
-            "UPDATE jobs SET min_cgpa=?, max_backlogs=?, required_skills=?, "
-            "allowed_branches=?, allowed_graduation_years=?, required_skill_levels=?, "
-            "application_open_date=?, application_close_date=?, rule_version=rule_version+1 "
-            "WHERE id=? AND tenant_id=?",
-            (
-                body.min_cgpa,
-                body.max_backlogs,
-                json.dumps(skills),
-                json.dumps(clean_branches),
-                json.dumps(clean_years),
-                json.dumps(clean_levels),
-                open_val,
-                close_val,
-                job_id,
+            _, open_val, close_val, clean_branches, clean_years, clean_levels = _validate_drive_dates_and_restrictions(
+                job["date_text"],
+                open_in,
+                close_in,
+                body.allowed_branches if body.allowed_branches is not None else job.get("allowed_branches", []),
+                body.allowed_graduation_years if body.allowed_graduation_years is not None else job.get("allowed_graduation_years", []),
+                skills,
+                body.required_skill_levels if body.required_skill_levels is not None else job.get("required_skill_levels", {}),
+            )
+            upd = c.execute(
+                "UPDATE jobs SET min_cgpa=?, max_backlogs=?, required_skills=?, "
+                "allowed_branches=?, allowed_graduation_years=?, required_skill_levels=?, "
+                "application_open_date=?, application_close_date=?, rule_version=rule_version+1, row_version=row_version+1 "
+                "WHERE id=? AND tenant_id=? AND state NOT IN ('closed','completed') AND rule_version=?",
+                (
+                    body.min_cgpa,
+                    body.max_backlogs,
+                    json.dumps(skills),
+                    json.dumps(clean_branches),
+                    json.dumps(clean_years),
+                    json.dumps(clean_levels),
+                    open_val,
+                    close_val,
+                    job_id,
+                    u["tenant_id"],
+                    current_rule_ver,
+                ),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="job_rules",
+                resource_id=job_id,
+            )
+            new_rule_ver = current_rule_ver + 1
+            log_event(
+                c,
                 u["tenant_id"],
-            ),
+                u["id"],
+                "drive.rules_updated",
+                {"job_id": job_id, "previous_rule_version": current_rule_ver, "new_rule_version": new_rule_ver},
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
         )
-        log_event(
-            c,
-            u["tenant_id"],
-            u["id"],
-            "drive.rules_updated",
-            {"job_id": job_id, "previous_rule_version": job["rule_version"]},
-        )
-    return {"success": True, "rule_version": job["rule_version"] + 1}
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_rule_ver)
+    return {"success": True, "rule_version": new_rule_ver, "row_version": int(job.get("row_version") or 1) + 1}
 
 
 def _build_competency_snapshot(c, tenant_id: int, student_id: int) -> dict:
@@ -4044,7 +4527,7 @@ def _cancel_open_schedules_for_application(
     ).fetchall()
     for sr in open_scheds:
         c.execute(
-            "UPDATE placement_schedules SET completion_status='cancelled', cancellation_reason=?, updated_at=? "
+            "UPDATE placement_schedules SET completion_status='cancelled', cancellation_reason=?, updated_at=?, row_version=row_version+1 "
             "WHERE id=? AND tenant_id=?",
             (reason, now, sr["id"], tenant_id),
         )
@@ -4061,145 +4544,231 @@ def _cancel_open_schedules_for_application(
 
 
 @app.post("/api/applications/{application_id}/decision")
-def app_decision(application_id: int, body: DecisionInput, u=Depends(principal)):
+def app_decision(
+    application_id: int,
+    body: DecisionInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    u=Depends(principal),
+):
     role_check(u, "officer", "college_admin")
+    op = f"POST:/api/applications/{application_id}/decision"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
     now = utc_now()
-    with connection() as c:
-        application = c.execute(
-            "SELECT * FROM applications WHERE id=? AND tenant_id=?",
-            (application_id, u["tenant_id"]),
-        ).fetchone()
-        if not application:
-            raise HTTPException(404, "Application not found")
-        if application["status"] != "pending_officer_review":
-            raise HTTPException(409, "Already reviewed")
-        note_clean = body.note.strip()
-        note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
-        if body.decision == "approved":
-            snap = _parse_json_safe(application["rule_snapshot"], {})
-            snap_job = {
-                "required_skills": snap["required_skills"],
-                "min_cgpa": snap["cgpa_rule"],
-                "max_backlogs": snap["backlog_rule"],
-                "rule_version": snap["rule_version"],
-                "allowed_branches": snap.get("allowed_branches", []),
-                "allowed_graduation_years": snap.get("allowed_graduation_years", []),
-                "required_skill_levels": snap.get("required_skill_levels", {}),
-            }
-            st_row = c.execute(
-                "SELECT id FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
-                (application["user_id"], u["tenant_id"]),
+    try:
+        with connection(immediate=True) as c:
+            application = c.execute(
+                "SELECT * FROM applications WHERE id=? AND tenant_id=?",
+                (application_id, u["tenant_id"]),
             ).fetchone()
-            live_check = eligibility(c, u, application["user_id"], snap_job) if st_row else {"eligible": False, "reasons": ["Student inactive or erased"]}
-            if not live_check["eligible"]:
-                log_event(
-                    c,
-                    u["tenant_id"],
-                    u["id"],
-                    "application.approval_blocked_stale_eligibility",
-                    {"application_id": application_id, "reasons": live_check["reasons"]},
-                )
-                c.commit()
-                raise HTTPException(
-                    409,
-                    "Cannot approve application: student no longer satisfies snapshotted eligibility (skill expired or revoked)",
-                )
-        new_stage = "shortlisted" if body.decision == "approved" else "rejected"
-        c.execute(
-            "UPDATE applications SET status=?, pipeline_stage=?, reviewed_by=?, reviewed_at=?, reason=? WHERE id=? AND tenant_id=?",
-            (body.decision, new_stage, u["id"], now, note_clean, application_id, u["tenant_id"]),
-        )
-        _record_stage_transition(
-            c, u["tenant_id"], application_id, application["pipeline_stage"], new_stage,
-            u["id"], u["role"], note_clean, "", now,
-        )
-        if body.decision == "rejected":
-            _cancel_open_schedules_for_application(
-                c, u["tenant_id"], application_id, u["id"], "Application rejected by placement officer", now
+            if not application:
+                raise HTTPException(404, "Application not found")
+            current_ver = int(application["row_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="application",
+                resource_id=application_id,
+                operation=op,
+                u=u,
             )
-        log_event(
-            c,
-            u["tenant_id"],
-            u["id"],
-            "application.review",
-            {"application_id": application_id, "decision": body.decision, "pipeline_stage": new_stage, "note_sha256": note_sha256, "note_len": len(note_clean)},
+            if application["status"] != "pending_officer_review":
+                raise HTTPException(409, "Already reviewed")
+            note_clean = body.note.strip()
+            note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
+            if body.decision == "approved":
+                snap = _parse_json_safe(application["rule_snapshot"], {})
+                snap_job = {
+                    "required_skills": snap["required_skills"],
+                    "min_cgpa": snap["cgpa_rule"],
+                    "max_backlogs": snap["backlog_rule"],
+                    "rule_version": snap["rule_version"],
+                    "allowed_branches": snap.get("allowed_branches", []),
+                    "allowed_graduation_years": snap.get("allowed_graduation_years", []),
+                    "required_skill_levels": snap.get("required_skill_levels", {}),
+                }
+                st_row = c.execute(
+                    "SELECT id FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+                    (application["user_id"], u["tenant_id"]),
+                ).fetchone()
+                live_check = eligibility(c, u, application["user_id"], snap_job) if st_row else {"eligible": False, "reasons": ["Student inactive or erased"]}
+                if not live_check["eligible"]:
+                    log_event(
+                        c,
+                        u["tenant_id"],
+                        u["id"],
+                        "application.approval_blocked_stale_eligibility",
+                        {"application_id": application_id, "reasons": live_check["reasons"]},
+                    )
+                    c.commit()
+                    raise HTTPException(
+                        409,
+                        "Cannot approve application: student no longer satisfies snapshotted eligibility (skill expired or revoked)",
+                    )
+            new_stage = "shortlisted" if body.decision == "approved" else "rejected"
+            upd = c.execute(
+                "UPDATE applications SET status=?, pipeline_stage=?, reviewed_by=?, reviewed_at=?, reason=?, row_version=row_version+1 "
+                "WHERE id=? AND tenant_id=? AND status='pending_officer_review' AND row_version=?",
+                (body.decision, new_stage, u["id"], now, note_clean, application_id, u["tenant_id"], current_ver),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="application",
+                resource_id=application_id,
+            )
+            new_ver = current_ver + 1
+            _record_stage_transition(
+                c, u["tenant_id"], application_id, application["pipeline_stage"], new_stage,
+                u["id"], u["role"], note_clean, "", now,
+            )
+            if body.decision == "rejected":
+                _cancel_open_schedules_for_application(
+                    c, u["tenant_id"], application_id, u["id"], "Application rejected by placement officer", now
+                )
+            log_event(
+                c,
+                u["tenant_id"],
+                u["id"],
+                "application.review",
+                {
+                    "application_id": application_id,
+                    "decision": body.decision,
+                    "pipeline_stage": new_stage,
+                    "row_version": new_ver,
+                    "note_sha256": note_sha256,
+                    "note_len": len(note_clean),
+                },
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
         )
-    return {"status": body.decision, "pipeline_stage": new_stage}
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
+    return {"status": body.decision, "pipeline_stage": new_stage, "row_version": new_ver}
 
 
 @app.post("/api/applications/{application_id}/stage")
-def advance_application_stage(application_id: int, body: StageTransitionInput, u=Depends(principal)):
+def advance_application_stage(
+    application_id: int,
+    body: StageTransitionInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    u=Depends(principal),
+):
     role_check(u, "officer", "college_admin")
+    op = f"POST:/api/applications/{application_id}/stage"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
     now = utc_now()
-    with connection() as c:
-        application = c.execute(
-            "SELECT * FROM applications WHERE id=? AND tenant_id=?",
-            (application_id, u["tenant_id"]),
-        ).fetchone()
-        if not application:
-            raise HTTPException(404, "Application not found")
-        cur_stage = application["pipeline_stage"] or "application_submitted"
-        allowed = _PIPELINE_TRANSITIONS.get(cur_stage, set())
-        if body.to_stage not in allowed:
-            raise HTTPException(409, f"Invalid pipeline stage transition from '{cur_stage}' to '{body.to_stage}'")
-        if body.to_stage == "shortlisted" and cur_stage in ("application_submitted", "officer_screening"):
-            snap = _parse_json_safe(application["rule_snapshot"], {})
-            snap_job = {
-                "required_skills": snap["required_skills"],
-                "min_cgpa": snap["cgpa_rule"],
-                "max_backlogs": snap["backlog_rule"],
-                "rule_version": snap["rule_version"],
-                "allowed_branches": snap.get("allowed_branches", []),
-                "allowed_graduation_years": snap.get("allowed_graduation_years", []),
-                "required_skill_levels": snap.get("required_skill_levels", {}),
-            }
-            live_check = eligibility(c, u, application["user_id"], snap_job)
-            if not live_check["eligible"]:
-                raise HTTPException(409, "Cannot shortlist: student no longer satisfies snapshotted eligibility")
-
-        vis_note = body.student_visible_note.strip()
-        int_note = body.internal_note.strip()
-        new_status = application["status"]
-        if body.to_stage == "rejected":
-            new_status = "rejected"
-        elif application["status"] == "pending_officer_review" and body.to_stage in ("shortlisted", "assessment", "interview", "final_selection"):
-            new_status = "approved"
-        combined_internal = (
-            ((application["internal_notes"] or "") + f"\n[{now} · {body.to_stage}] {int_note}").strip()
-            if int_note
-            else (application["internal_notes"] or "")
-        )
-        c.execute(
-            "UPDATE applications SET status=?, pipeline_stage=?, reason=?, internal_notes=?, reviewed_by=?, reviewed_at=? "
-            "WHERE id=? AND tenant_id=?",
-            (new_status, body.to_stage, vis_note, combined_internal, u["id"], now, application_id, u["tenant_id"]),
-        )
-        _record_stage_transition(
-            c, u["tenant_id"], application_id, cur_stage, body.to_stage,
-            u["id"], u["role"], vis_note, int_note, now,
-        )
-        if body.to_stage == "rejected":
-            _cancel_open_schedules_for_application(
-                c, u["tenant_id"], application_id, u["id"], "Application rejected by placement officer", now
+    try:
+        with connection(immediate=True) as c:
+            application = c.execute(
+                "SELECT * FROM applications WHERE id=? AND tenant_id=?",
+                (application_id, u["tenant_id"]),
+            ).fetchone()
+            if not application:
+                raise HTTPException(404, "Application not found")
+            current_ver = int(application["row_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="application",
+                resource_id=application_id,
+                operation=op,
+                u=u,
             )
-        log_event(
-            c,
-            u["tenant_id"],
-            u["id"],
-            "application.stage_changed",
-            {
-                "application_id": application_id,
-                "from_stage": cur_stage,
-                "to_stage": body.to_stage,
-                "note_sha256": hashlib.sha256(vis_note.encode("utf-8")).hexdigest(),
-                "has_internal_note": bool(int_note),
-            },
+            cur_stage = application["pipeline_stage"] or "application_submitted"
+            allowed = _PIPELINE_TRANSITIONS.get(cur_stage, set())
+            if body.to_stage not in allowed:
+                raise HTTPException(409, f"Invalid pipeline stage transition from '{cur_stage}' to '{body.to_stage}'")
+            if body.to_stage == "shortlisted" and cur_stage in ("application_submitted", "officer_screening"):
+                snap = _parse_json_safe(application["rule_snapshot"], {})
+                snap_job = {
+                    "required_skills": snap["required_skills"],
+                    "min_cgpa": snap["cgpa_rule"],
+                    "max_backlogs": snap["backlog_rule"],
+                    "rule_version": snap["rule_version"],
+                    "allowed_branches": snap.get("allowed_branches", []),
+                    "allowed_graduation_years": snap.get("allowed_graduation_years", []),
+                    "required_skill_levels": snap.get("required_skill_levels", {}),
+                }
+                live_check = eligibility(c, u, application["user_id"], snap_job)
+                if not live_check["eligible"]:
+                    raise HTTPException(409, "Cannot shortlist: student no longer satisfies snapshotted eligibility")
+
+            vis_note = body.student_visible_note.strip()
+            int_note = body.internal_note.strip()
+            new_status = application["status"]
+            if body.to_stage == "rejected":
+                new_status = "rejected"
+            elif application["status"] == "pending_officer_review" and body.to_stage in ("shortlisted", "assessment", "interview", "final_selection"):
+                new_status = "approved"
+            combined_internal = (
+                ((application["internal_notes"] or "") + f"\n[{now} · {body.to_stage}] {int_note}").strip()
+                if int_note
+                else (application["internal_notes"] or "")
+            )
+            upd = c.execute(
+                "UPDATE applications SET status=?, pipeline_stage=?, reason=?, internal_notes=?, reviewed_by=?, reviewed_at=?, row_version=row_version+1 "
+                "WHERE id=? AND tenant_id=? AND pipeline_stage=? AND row_version=?",
+                (new_status, body.to_stage, vis_note, combined_internal, u["id"], now, application_id, u["tenant_id"], cur_stage, current_ver),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="application",
+                resource_id=application_id,
+            )
+            new_ver = current_ver + 1
+            _record_stage_transition(
+                c, u["tenant_id"], application_id, cur_stage, body.to_stage,
+                u["id"], u["role"], vis_note, int_note, now,
+            )
+            if body.to_stage == "rejected":
+                _cancel_open_schedules_for_application(
+                    c, u["tenant_id"], application_id, u["id"], "Application rejected by placement officer", now
+                )
+            log_event(
+                c,
+                u["tenant_id"],
+                u["id"],
+                "application.stage_changed",
+                {
+                    "application_id": application_id,
+                    "from_stage": cur_stage,
+                    "to_stage": body.to_stage,
+                    "row_version": new_ver,
+                    "note_sha256": hashlib.sha256(vis_note.encode("utf-8")).hexdigest(),
+                    "has_internal_note": bool(int_note),
+                },
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
         )
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
     return {
         "application_id": application_id,
         "from_stage": cur_stage,
         "pipeline_stage": body.to_stage,
         "status": new_status,
+        "row_version": new_ver,
     }
 
 
@@ -4232,19 +4801,23 @@ def application_history(application_id: int, u=Depends(principal)):
 def withdraw_application(application_id: int, u=Depends(principal)):
     role_check(u, "student")
     now = utc_now()
-    with connection() as c:
+    with connection(immediate=True) as c:
         application = c.execute(
-            "SELECT id, status, pipeline_stage FROM applications WHERE id=? AND tenant_id=? AND user_id=?",
+            "SELECT id, status, pipeline_stage, row_version FROM applications WHERE id=? AND tenant_id=? AND user_id=?",
             (application_id, u["tenant_id"], u["id"]),
         ).fetchone()
         if not application:
             raise HTTPException(404, "Application not found")
         if application["status"] != "pending_officer_review":
             raise HTTPException(409, "Only pending applications can be withdrawn")
-        c.execute(
-            "UPDATE applications SET status='withdrawn', pipeline_stage='withdrawn', withdrawn_at=? WHERE id=? AND tenant_id=? AND user_id=?",
-            (now, application_id, u["tenant_id"], u["id"]),
+        current_ver = int(application["row_version"] or 1)
+        upd = c.execute(
+            "UPDATE applications SET status='withdrawn', pipeline_stage='withdrawn', withdrawn_at=?, row_version=row_version+1 "
+            "WHERE id=? AND tenant_id=? AND user_id=? AND status='pending_officer_review' AND row_version=?",
+            (now, application_id, u["tenant_id"], u["id"], current_ver),
         )
+        if upd.rowcount != 1:
+            raise HTTPException(409, "Concurrent modification detected on application; reload and retry")
         _record_stage_transition(
             c, u["tenant_id"], application_id, application["pipeline_stage"], "withdrawn",
             u["id"], u["role"], "Application withdrawn by student.", "", now,
@@ -4252,8 +4825,8 @@ def withdraw_application(application_id: int, u=Depends(principal)):
         _cancel_open_schedules_for_application(
             c, u["tenant_id"], application_id, u["id"], "Application withdrawn by student", now
         )
-        log_event(c, u["tenant_id"], u["id"], "application.withdrawn", {"application_id": application_id})
-    return {"id": application_id, "status": "withdrawn", "pipeline_stage": "withdrawn", "withdrawn_at": now}
+        log_event(c, u["tenant_id"], u["id"], "application.withdrawn", {"application_id": application_id, "row_version": current_ver + 1})
+    return {"id": application_id, "status": "withdrawn", "pipeline_stage": "withdrawn", "withdrawn_at": now, "row_version": current_ver + 1}
 
 
 # ---------- Interview & Assessment Coordination ----------
@@ -4297,85 +4870,141 @@ def create_schedule(application_id: int, body: ScheduleCreateInput, u=Depends(pr
 
 
 @app.patch("/api/schedules/{schedule_id}")
-def update_schedule(schedule_id: int, body: ScheduleUpdateInput, u=Depends(principal)):
+def update_schedule(
+    schedule_id: int,
+    body: ScheduleUpdateInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    u=Depends(principal),
+):
     role_check(u, "officer", "college_admin")
+    op = f"PATCH:/api/schedules/{schedule_id}"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
     now = utc_now()
-    with connection() as c:
-        row = c.execute("SELECT * FROM placement_schedules WHERE id=? AND tenant_id=?", (schedule_id, u["tenant_id"])).fetchone()
-        if not row:
-            raise HTTPException(404, "Schedule not found")
-        if row["completion_status"] in ("completed", "cancelled"):
-            raise HTTPException(409, f"Cannot modify a '{row['completion_status']}' schedule")
+    try:
+        with connection(immediate=True) as c:
+            row = c.execute("SELECT * FROM placement_schedules WHERE id=? AND tenant_id=?", (schedule_id, u["tenant_id"])).fetchone()
+            if not row:
+                raise HTTPException(404, "Schedule not found")
+            current_ver = int(row["row_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="schedule",
+                resource_id=schedule_id,
+                operation=op,
+                u=u,
+            )
+            if row["completion_status"] in ("completed", "cancelled"):
+                raise HTTPException(409, f"Cannot modify a '{row['completion_status']}' schedule")
 
-        reason_clean = body.reason.strip()
-        prev_at = row["scheduled_at"]
-        new_at = prev_at
-        new_loc = row["location_or_link"]
-        new_notif = row["notification_status"]
-        new_status = row["completion_status"]
-        new_resched = int(row["reschedule_count"] or 0)
-        cancel_reason = row["cancellation_reason"]
+            reason_clean = body.reason.strip()
+            prev_at = row["scheduled_at"]
+            prev_status = row["completion_status"]
+            new_at = prev_at
+            new_loc = row["location_or_link"]
+            new_notif = row["notification_status"]
+            new_status = prev_status
+            new_resched = int(row["reschedule_count"] or 0)
+            cancel_reason = row["cancellation_reason"]
 
-        if body.action == "reschedule":
-            if not body.scheduled_at or len(reason_clean) < 6:
-                raise HTTPException(422, "Rescheduling requires scheduled_at and a reason of at least 6 characters")
-            new_at = _validate_iso_datetime(body.scheduled_at)
-            if body.location_or_link:
-                new_loc = _validate_location_or_link(body.location_or_link)
-            new_status = "rescheduled"
-            new_notif = "notified"
-            new_resched += 1
-            ev_type = "rescheduled"
-        elif body.action == "cancel":
-            if len(reason_clean) < 6:
-                raise HTTPException(422, "Cancellation requires a reason of at least 6 characters")
-            new_status = "cancelled"
-            cancel_reason = reason_clean
-            ev_type = "cancelled"
-        else:
-            new_status = "completed"
-            ev_type = "completed"
+            if body.action == "reschedule":
+                if not body.scheduled_at or len(reason_clean) < 6:
+                    raise HTTPException(422, "Rescheduling requires scheduled_at and a reason of at least 6 characters")
+                new_at = _validate_iso_datetime(body.scheduled_at)
+                if body.location_or_link:
+                    new_loc = _validate_location_or_link(body.location_or_link)
+                new_status = "rescheduled"
+                new_notif = "notified"
+                new_resched += 1
+                ev_type = "rescheduled"
+            elif body.action == "cancel":
+                if len(reason_clean) < 6:
+                    raise HTTPException(422, "Cancellation requires a reason of at least 6 characters")
+                new_status = "cancelled"
+                cancel_reason = reason_clean
+                ev_type = "cancelled"
+            else:
+                new_status = "completed"
+                ev_type = "completed"
 
-        c.execute(
-            """
-            UPDATE placement_schedules
-            SET scheduled_at=?, location_or_link=?, notification_status=?, completion_status=?,
-                cancellation_reason=?, reschedule_count=?, updated_at=?
-            WHERE id=? AND tenant_id=?
-            """,
-            (new_at, new_loc, new_notif, new_status, cancel_reason, new_resched, now, schedule_id, u["tenant_id"]),
+            upd = c.execute(
+                """
+                UPDATE placement_schedules
+                SET scheduled_at=?, location_or_link=?, notification_status=?, completion_status=?,
+                    cancellation_reason=?, reschedule_count=?, updated_at=?, row_version=row_version+1
+                WHERE id=? AND tenant_id=? AND completion_status=? AND row_version=?
+                """,
+                (
+                    new_at, new_loc, new_notif, new_status, cancel_reason, new_resched, now,
+                    schedule_id, u["tenant_id"], prev_status, current_ver,
+                ),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="schedule",
+                resource_id=schedule_id,
+            )
+            new_ver = current_ver + 1
+            c.execute(
+                "INSERT INTO schedule_history(tenant_id, schedule_id, event_type, previous_scheduled_at, new_scheduled_at, reason, actor_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (u["tenant_id"], schedule_id, ev_type, prev_at, new_at, reason_clean or ev_type, u["id"], now),
+            )
+            log_event(
+                c, u["tenant_id"], u["id"], "schedule.updated",
+                {"schedule_id": schedule_id, "action": body.action, "completion_status": new_status, "row_version": new_ver},
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
         )
-        c.execute(
-            "INSERT INTO schedule_history(tenant_id, schedule_id, event_type, previous_scheduled_at, new_scheduled_at, reason, actor_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (u["tenant_id"], schedule_id, ev_type, prev_at, new_at, reason_clean or ev_type, u["id"], now),
-        )
-        log_event(c, u["tenant_id"], u["id"], "schedule.updated", {"schedule_id": schedule_id, "action": body.action, "completion_status": new_status})
-    return {"id": schedule_id, "completion_status": new_status, "scheduled_at": new_at, "reschedule_count": new_resched, "notification_status": new_notif}
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
+    return {
+        "id": schedule_id,
+        "completion_status": new_status,
+        "scheduled_at": new_at,
+        "reschedule_count": new_resched,
+        "notification_status": new_notif,
+        "row_version": new_ver,
+    }
 
 
 @app.post("/api/schedules/{schedule_id}/acknowledge")
 def acknowledge_schedule(schedule_id: int, u=Depends(principal)):
     role_check(u, "student")
     now = utc_now()
-    with connection() as c:
+    with connection(immediate=True) as c:
         row = c.execute(
             "SELECT * FROM placement_schedules WHERE id=? AND tenant_id=? AND user_id=?",
             (schedule_id, u["tenant_id"], u["id"]),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Schedule not found")
-        c.execute(
-            "UPDATE placement_schedules SET notification_status='acknowledged', updated_at=? WHERE id=? AND tenant_id=?",
-            (now, schedule_id, u["tenant_id"]),
+        current_ver = int(row["row_version"] or 1)
+        upd = c.execute(
+            "UPDATE placement_schedules SET notification_status='acknowledged', updated_at=?, row_version=row_version+1 "
+            "WHERE id=? AND tenant_id=? AND row_version=?",
+            (now, schedule_id, u["tenant_id"], current_ver),
         )
+        if upd.rowcount != 1:
+            raise HTTPException(409, "Concurrent schedule update detected; reload and retry")
         c.execute(
             "INSERT INTO schedule_history(tenant_id, schedule_id, event_type, previous_scheduled_at, new_scheduled_at, reason, actor_id, created_at) "
             "VALUES (?, ?, 'acknowledged', ?, ?, 'Student acknowledged schedule', ?, ?)",
             (u["tenant_id"], schedule_id, row["scheduled_at"], row["scheduled_at"], u["id"], now),
         )
-        log_event(c, u["tenant_id"], u["id"], "schedule.acknowledged", {"schedule_id": schedule_id})
-    return {"id": schedule_id, "notification_status": "acknowledged"}
+        log_event(c, u["tenant_id"], u["id"], "schedule.acknowledged", {"schedule_id": schedule_id, "row_version": current_ver + 1})
+    return {"id": schedule_id, "notification_status": "acknowledged", "row_version": current_ver + 1}
 
 
 @app.get("/api/schedules")
@@ -4433,10 +5062,12 @@ def list_schedules(
 def issue_offer(
     application_id: int,
     body: OfferCreateInput,
+    response: Response,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     u=Depends(principal),
 ):
     role_check(u, "officer", "college_admin")
+    op = f"POST:/api/applications/{application_id}/offer"
     try:
         iss_d = datetime.strptime(body.issue_date, "%Y-%m-%d").date()
         dl_d = datetime.strptime(body.response_deadline, "%Y-%m-%d").date()
@@ -4445,9 +5076,9 @@ def issue_offer(
     if iss_d > dl_d:
         raise HTTPException(422, "issue_date must be on or before response_deadline")
     now = utc_now()
-    with connection() as c:
+    with connection(immediate=True) as c:
         idem_clean, idem_hash, cached = _check_idempotency(
-            c, u["tenant_id"], u["id"], f"POST:/api/applications/{application_id}/offer", idempotency_key,
+            c, u["tenant_id"], u["id"], op, idempotency_key,
             body.model_dump(),
         )
         if cached is not None:
@@ -4470,8 +5101,8 @@ def issue_offer(
             INSERT INTO placement_offers(
                 tenant_id, application_id, job_id, user_id, opportunity_kind,
                 offer_status, issue_date, response_deadline, compensation_summary,
-                outcome_status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'issued', ?, ?, ?, 'pending_response', ?, ?)
+                outcome_status, created_at, updated_at, row_version
+            ) VALUES (?, ?, ?, ?, ?, 'issued', ?, ?, ?, 'pending_response', ?, ?, 1)
             """,
             (
                 u["tenant_id"], application_id, app_row["job_id"], app_row["user_id"], opp_kind,
@@ -4480,7 +5111,7 @@ def issue_offer(
         )
         oid = cur.lastrowid
         c.execute(
-            "UPDATE applications SET pipeline_stage='offer_issued', status='approved', reviewed_by=?, reviewed_at=? WHERE id=? AND tenant_id=?",
+            "UPDATE applications SET pipeline_stage='offer_issued', status='approved', reviewed_by=?, reviewed_at=?, row_version=row_version+1 WHERE id=? AND tenant_id=?",
             (u["id"], now, application_id, u["tenant_id"]),
         )
         _record_stage_transition(
@@ -4497,19 +5128,20 @@ def issue_offer(
             c, u["tenant_id"], u["id"], "offer.issued",
             {"offer_id": oid, "application_id": application_id, "opportunity_kind": opp_kind, "response_deadline": dl_d.isoformat()},
         )
-    resp_body = {
-        "id": oid,
-        "application_id": application_id,
-        "opportunity_kind": opp_kind,
-        "offer_status": "issued",
-        "outcome_status": "pending_response",
-        "pipeline_stage": "offer_issued",
-    }
-    with connection() as c2:
+        resp_body = {
+            "id": oid,
+            "application_id": application_id,
+            "opportunity_kind": opp_kind,
+            "offer_status": "issued",
+            "outcome_status": "pending_response",
+            "pipeline_stage": "offer_issued",
+            "row_version": 1,
+        }
         _save_idempotency(
-            c2, u["tenant_id"], u["id"], f"POST:/api/applications/{application_id}/offer",
+            c, u["tenant_id"], u["id"], op,
             idem_clean, idem_hash, 201, resp_body,
         )
+    _set_etag(response, 1)
     return resp_body
 
 
@@ -4517,154 +5149,309 @@ def issue_offer(
 def respond_to_offer(
     offer_id: int,
     body: OfferRespondInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     u=Depends(principal),
 ):
     role_check(u, "student")
+    op = f"POST:/api/offers/{offer_id}/respond"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
     now = utc_now()
-    with connection() as c:
-        idem_clean, idem_hash, cached = _check_idempotency(
-            c, u["tenant_id"], u["id"], f"POST:/api/offers/{offer_id}/respond", idempotency_key,
-            body.model_dump(),
-        )
-        if cached is not None:
-            return cached
-        offer = c.execute(
-            "SELECT * FROM placement_offers WHERE id=? AND tenant_id=? AND user_id=?",
-            (offer_id, u["tenant_id"], u["id"]),
-        ).fetchone()
-        if not offer:
-            raise HTTPException(404, "Offer not found")
-        if offer["offer_status"] != "issued":
-            raise HTTPException(409, f"Cannot respond to an offer in status '{offer['offer_status']}'")
-        if body.decision == "accept":
-            # M5-DEF-04: Reject acceptance after the configured response deadline.
-            today_utc = datetime.now(timezone.utc).date().isoformat()
-            if offer["response_deadline"] and today_utc > offer["response_deadline"]:
-                raise HTTPException(409, "Offer response deadline has passed")
-            dup = c.execute(
-                "SELECT id FROM placement_offers WHERE tenant_id=? AND user_id=? AND opportunity_kind=? AND outcome_status='confirmed_placed'",
-                (u["tenant_id"], u["id"], offer["opportunity_kind"]),
+    try:
+        with connection(immediate=True) as c:
+            idem_clean, idem_hash, cached = _check_idempotency(
+                c, u["tenant_id"], u["id"], op, idempotency_key,
+                body.model_dump(),
+            )
+            if cached is not None:
+                return cached
+            offer = c.execute(
+                "SELECT * FROM placement_offers WHERE id=? AND tenant_id=? AND user_id=?",
+                (offer_id, u["tenant_id"], u["id"]),
             ).fetchone()
-            if dup:
-                raise HTTPException(409, f"A confirmed '{offer['opportunity_kind']}' placement outcome already exists")
-            new_offer_st = "accepted"
-            new_outcome_st = "pending_officer_verification"
-            new_stage = "offer_accepted"
-            audit_ev = "student_accepted"
-        else:
-            new_offer_st = "declined"
-            new_outcome_st = "declined"
-            new_stage = "offer_declined"
-            audit_ev = "student_declined"
-        note_clean = body.note.strip()
-        c.execute(
-            """
-            UPDATE placement_offers
-            SET offer_status=?, outcome_status=?, student_responded_at=?, student_response_note=?, updated_at=?
-            WHERE id=? AND tenant_id=? AND user_id=?
-            """,
-            (new_offer_st, new_outcome_st, now, note_clean, now, offer_id, u["tenant_id"], u["id"]),
+            if not offer:
+                raise HTTPException(404, "Offer not found")
+            current_ver = int(offer["row_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="offer",
+                resource_id=offer_id,
+                operation=op,
+                u=u,
+            )
+            if offer["offer_status"] != "issued":
+                raise HTTPException(409, f"Cannot respond to an offer in status '{offer['offer_status']}'")
+            if body.decision == "accept":
+                # M5-DEF-04: Reject acceptance after the configured response deadline.
+                today_utc = datetime.now(timezone.utc).date().isoformat()
+                if offer["response_deadline"] and today_utc > offer["response_deadline"]:
+                    raise HTTPException(409, "Offer response deadline has passed")
+                dup = c.execute(
+                    "SELECT id FROM placement_offers WHERE tenant_id=? AND user_id=? AND opportunity_kind=? AND outcome_status='confirmed_placed'",
+                    (u["tenant_id"], u["id"], offer["opportunity_kind"]),
+                ).fetchone()
+                if dup:
+                    raise HTTPException(409, f"A confirmed '{offer['opportunity_kind']}' placement outcome already exists")
+                new_offer_st = "accepted"
+                new_outcome_st = "pending_officer_verification"
+                new_stage = "offer_accepted"
+                audit_ev = "student_accepted"
+            else:
+                new_offer_st = "declined"
+                new_outcome_st = "declined"
+                new_stage = "offer_declined"
+                audit_ev = "student_declined"
+            note_clean = body.note.strip()
+            upd = c.execute(
+                """
+                UPDATE placement_offers
+                SET offer_status=?, outcome_status=?, student_responded_at=?, student_response_note=?, updated_at=?, row_version=row_version+1
+                WHERE id=? AND tenant_id=? AND user_id=? AND offer_status='issued' AND row_version=?
+                """,
+                (new_offer_st, new_outcome_st, now, note_clean, now, offer_id, u["tenant_id"], u["id"], current_ver),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="offer",
+                resource_id=offer_id,
+            )
+            new_ver = current_ver + 1
+            c.execute(
+                "UPDATE applications SET pipeline_stage=?, row_version=row_version+1 WHERE id=? AND tenant_id=?",
+                (new_stage, offer["application_id"], u["tenant_id"]),
+            )
+            _record_stage_transition(
+                c, u["tenant_id"], offer["application_id"], "offer_issued", new_stage,
+                u["id"], u["role"], f"Student {new_offer_st} offer.", "", now,
+            )
+            c.execute(
+                "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
+                "VALUES (?, ?, ?, 'issued', ?, ?, ?, ?)",
+                (u["tenant_id"], offer_id, audit_ev, new_offer_st, u["id"], note_clean or audit_ev, now),
+            )
+            log_event(
+                c, u["tenant_id"], u["id"], "offer.student_responded",
+                {"offer_id": offer_id, "decision": body.decision, "row_version": new_ver},
+            )
+            resp_body = {
+                "id": offer_id,
+                "offer_status": new_offer_st,
+                "outcome_status": new_outcome_st,
+                "pipeline_stage": new_stage,
+                "row_version": new_ver,
+            }
+            _save_idempotency(c, u["tenant_id"], u["id"], op, idem_clean, idem_hash, 200, resp_body)
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
+            current_version=exc.current_version,
         )
-        c.execute(
-            "UPDATE applications SET pipeline_stage=? WHERE id=? AND tenant_id=?",
-            (new_stage, offer["application_id"], u["tenant_id"]),
+        raise HTTPException(exc.status_code, exc.detail)
+    except _CoiViolation as exc:
+        log_security_failure(
+            tenant_id=u["tenant_id"],
+            actor_id=u["id"],
+            operation=op,
+            failure_code=exc.failure_code,
+            http_status=exc.status_code,
+            detail=f"{exc.target_type}#{exc.target_id} blocked ({exc.reason_code})",
         )
-        _record_stage_transition(
-            c, u["tenant_id"], offer["application_id"], "offer_issued", new_stage,
-            u["id"], u["role"], f"Student {new_offer_st} offer.", "", now,
-        )
-        c.execute(
-            "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
-            "VALUES (?, ?, ?, 'issued', ?, ?, ?, ?)",
-            (u["tenant_id"], offer_id, audit_ev, new_offer_st, u["id"], note_clean or audit_ev, now),
-        )
-        log_event(c, u["tenant_id"], u["id"], "offer.student_responded", {"offer_id": offer_id, "decision": body.decision})
-        resp_body = {"id": offer_id, "offer_status": new_offer_st, "outcome_status": new_outcome_st, "pipeline_stage": new_stage}
-        _save_idempotency(c, u["tenant_id"], u["id"], f"POST:/api/offers/{offer_id}/respond", idem_clean, idem_hash, 200, resp_body)
+        with connection() as ac:
+            log_event(
+                ac,
+                u["tenant_id"],
+                u["id"],
+                "coi.review_blocked",
+                {"target_type": exc.target_type, "target_id": exc.target_id, "reason_code": exc.reason_code},
+            )
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
     return resp_body
 
 
 @app.post("/api/offers/{offer_id}/verify-outcome")
-def verify_offer_outcome(offer_id: int, body: OfferVerifyOutcomeInput, u=Depends(principal)):
+def verify_offer_outcome(
+    offer_id: int,
+    body: OfferVerifyOutcomeInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    u=Depends(principal),
+):
     role_check(u, "officer", "college_admin")
+    op = f"POST:/api/offers/{offer_id}/verify-outcome"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
     now = utc_now()
-    with connection() as c:
-        offer = c.execute("SELECT * FROM placement_offers WHERE id=? AND tenant_id=?", (offer_id, u["tenant_id"])).fetchone()
-        if not offer:
-            raise HTTPException(404, "Offer not found")
-        if offer["offer_status"] != "accepted" or offer["outcome_status"] != "pending_officer_verification":
-            raise HTTPException(409, "Only accepted offers pending officer verification can be confirmed")
-        dup = c.execute(
-            "SELECT id FROM placement_offers WHERE tenant_id=? AND user_id=? AND opportunity_kind=? AND outcome_status='confirmed_placed' AND id<>?",
-            (u["tenant_id"], offer["user_id"], offer["opportunity_kind"], offer_id),
-        ).fetchone()
-        if dup:
-            raise HTTPException(409, f"Duplicate confirmed '{offer['opportunity_kind']}' placement outcome is prohibited")
-        c.execute(
-            """
-            UPDATE placement_offers
-            SET outcome_status='confirmed_placed', officer_verified_by=?, officer_verified_at=?, updated_at=?
-            WHERE id=? AND tenant_id=?
-            """,
-            (u["id"], now, now, offer_id, u["tenant_id"]),
+    try:
+        with connection(immediate=True) as c:
+            offer = c.execute("SELECT * FROM placement_offers WHERE id=? AND tenant_id=?", (offer_id, u["tenant_id"])).fetchone()
+            if not offer:
+                raise HTTPException(404, "Offer not found")
+            current_ver = int(offer["row_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="offer",
+                resource_id=offer_id,
+                operation=op,
+                u=u,
+            )
+            if offer["offer_status"] != "accepted" or offer["outcome_status"] != "pending_officer_verification":
+                raise HTTPException(409, "Only accepted offers pending officer verification can be confirmed")
+            dup = c.execute(
+                "SELECT id FROM placement_offers WHERE tenant_id=? AND user_id=? AND opportunity_kind=? AND outcome_status='confirmed_placed' AND id<>?",
+                (u["tenant_id"], offer["user_id"], offer["opportunity_kind"], offer_id),
+            ).fetchone()
+            if dup:
+                raise HTTPException(409, f"Duplicate confirmed '{offer['opportunity_kind']}' placement outcome is prohibited")
+            upd = c.execute(
+                """
+                UPDATE placement_offers
+                SET outcome_status='confirmed_placed', officer_verified_by=?, officer_verified_at=?, updated_at=?, row_version=row_version+1
+                WHERE id=? AND tenant_id=? AND offer_status='accepted' AND outcome_status='pending_officer_verification' AND row_version=?
+                """,
+                (u["id"], now, now, offer_id, u["tenant_id"], current_ver),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="offer",
+                resource_id=offer_id,
+            )
+            new_ver = current_ver + 1
+            c.execute(
+                "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
+                "VALUES (?, ?, 'officer_verified_outcome', 'pending_officer_verification', 'confirmed_placed', ?, ?, ?)",
+                (u["tenant_id"], offer_id, u["id"], body.note.strip(), now),
+            )
+            log_event(
+                c, u["tenant_id"], u["id"], "offer.outcome_verified",
+                {"offer_id": offer_id, "opportunity_kind": offer["opportunity_kind"], "outcome_status": "confirmed_placed", "row_version": new_ver},
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
         )
-        c.execute(
-            "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
-            "VALUES (?, ?, 'officer_verified_outcome', 'pending_officer_verification', 'confirmed_placed', ?, ?, ?)",
-            (u["tenant_id"], offer_id, u["id"], body.note.strip(), now),
-        )
-        log_event(
-            c, u["tenant_id"], u["id"], "offer.outcome_verified",
-            {"offer_id": offer_id, "opportunity_kind": offer["opportunity_kind"], "outcome_status": "confirmed_placed"},
-        )
-    return {"id": offer_id, "outcome_status": "confirmed_placed", "officer_verified_by": u["id"], "officer_verified_at": now}
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
+    return {
+        "id": offer_id,
+        "outcome_status": "confirmed_placed",
+        "officer_verified_by": u["id"],
+        "officer_verified_at": now,
+        "row_version": new_ver,
+    }
 
 
 @app.post("/api/offers/{offer_id}/correct")
-def correct_offer(offer_id: int, body: OfferCorrectionInput, u=Depends(principal)):
+def correct_offer(
+    offer_id: int,
+    body: OfferCorrectionInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    u=Depends(principal),
+):
     role_check(u, "officer", "college_admin")
+    op = f"POST:/api/offers/{offer_id}/correct"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
     now = utc_now()
     reason_clean = body.reason.strip()
     reason_sha256 = hashlib.sha256(reason_clean.encode("utf-8")).hexdigest()
-    with connection() as c:
-        offer = c.execute("SELECT * FROM placement_offers WHERE id=? AND tenant_id=?", (offer_id, u["tenant_id"])).fetchone()
-        if not offer:
-            raise HTTPException(404, "Offer not found")
-        if offer["offer_status"] in ("withdrawn_by_officer", "superseded"):
-            raise HTTPException(409, f"Offer is already in corrected state '{offer['offer_status']}'")
-        prev_st = offer["offer_status"]
-        c.execute(
-            "UPDATE placement_offers SET offer_status=?, outcome_status='cancelled', correction_reason=?, updated_at=? "
-            "WHERE id=? AND tenant_id=?",
-            (body.new_offer_status, reason_clean, now, offer_id, u["tenant_id"]),
+    try:
+        with connection(immediate=True) as c:
+            offer = c.execute("SELECT * FROM placement_offers WHERE id=? AND tenant_id=?", (offer_id, u["tenant_id"])).fetchone()
+            if not offer:
+                raise HTTPException(404, "Offer not found")
+            current_ver = int(offer["row_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="offer",
+                resource_id=offer_id,
+                operation=op,
+                u=u,
+            )
+            if offer["offer_status"] in ("withdrawn_by_officer", "superseded"):
+                raise HTTPException(409, f"Offer is already in corrected state '{offer['offer_status']}'")
+            prev_st = offer["offer_status"]
+            upd = c.execute(
+                "UPDATE placement_offers SET offer_status=?, outcome_status='cancelled', correction_reason=?, updated_at=?, row_version=row_version+1 "
+                "WHERE id=? AND tenant_id=? AND offer_status=? AND row_version=?",
+                (body.new_offer_status, reason_clean, now, offer_id, u["tenant_id"], prev_st, current_ver),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="offer",
+                resource_id=offer_id,
+            )
+            new_ver = current_ver + 1
+            c.execute(
+                "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
+                "VALUES (?, ?, 'officer_corrected', ?, ?, ?, ?, ?)",
+                (u["tenant_id"], offer_id, prev_st, body.new_offer_status, u["id"], reason_clean, now),
+            )
+            # M5-DEF-04: Keep application pipeline state synchronized when an officer withdraws an offer.
+            if body.new_offer_status == "withdrawn_by_officer":
+                app_row = c.execute(
+                    "SELECT pipeline_stage FROM applications WHERE id=? AND tenant_id=?",
+                    (offer["application_id"], u["tenant_id"]),
+                ).fetchone()
+                if app_row and app_row["pipeline_stage"] not in ("rejected", "withdrawn"):
+                    c.execute(
+                        "UPDATE applications SET status='rejected', pipeline_stage='rejected', reviewed_by=?, reviewed_at=?, row_version=row_version+1 "
+                        "WHERE id=? AND tenant_id=?",
+                        (u["id"], now, offer["application_id"], u["tenant_id"]),
+                    )
+                    _record_stage_transition(
+                        c, u["tenant_id"], offer["application_id"], app_row["pipeline_stage"], "rejected",
+                        u["id"], u["role"], "Offer withdrawn by placement officer.", "", now,
+                    )
+            log_event(
+                c, u["tenant_id"], u["id"], "offer.corrected",
+                {
+                    "offer_id": offer_id,
+                    "previous_status": prev_st,
+                    "new_offer_status": body.new_offer_status,
+                    "row_version": new_ver,
+                    "reason_sha256": reason_sha256,
+                },
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
         )
-        c.execute(
-            "INSERT INTO offer_outcomes_audit(tenant_id, offer_id, event_type, previous_status, new_status, actor_id, reason, created_at) "
-            "VALUES (?, ?, 'officer_corrected', ?, ?, ?, ?, ?)",
-            (u["tenant_id"], offer_id, prev_st, body.new_offer_status, u["id"], reason_clean, now),
-        )
-        # M5-DEF-04: Keep application pipeline state synchronized when an officer withdraws an offer.
-        if body.new_offer_status == "withdrawn_by_officer":
-            app_row = c.execute(
-                "SELECT pipeline_stage FROM applications WHERE id=? AND tenant_id=?",
-                (offer["application_id"], u["tenant_id"]),
-            ).fetchone()
-            if app_row and app_row["pipeline_stage"] not in ("rejected", "withdrawn"):
-                c.execute(
-                    "UPDATE applications SET status='rejected', pipeline_stage='rejected', reviewed_by=?, reviewed_at=? "
-                    "WHERE id=? AND tenant_id=?",
-                    (u["id"], now, offer["application_id"], u["tenant_id"]),
-                )
-                _record_stage_transition(
-                    c, u["tenant_id"], offer["application_id"], app_row["pipeline_stage"], "rejected",
-                    u["id"], u["role"], "Offer withdrawn by placement officer.", "", now,
-                )
-        log_event(
-            c, u["tenant_id"], u["id"], "offer.corrected",
-            {"offer_id": offer_id, "previous_status": prev_st, "new_offer_status": body.new_offer_status, "reason_sha256": reason_sha256},
-        )
-    return {"id": offer_id, "offer_status": body.new_offer_status, "outcome_status": "cancelled"}
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
+    return {
+        "id": offer_id,
+        "offer_status": body.new_offer_status,
+        "outcome_status": "cancelled",
+        "row_version": new_ver,
+    }
 
 
 @app.get("/api/offers")
@@ -4859,29 +5646,76 @@ def appeals(u=Depends(principal)):
 
 
 @app.post("/api/appeals/{appeal_id}/decision")
-def appeal_decision(appeal_id: int, body: AppealDecisionInput, u=Depends(principal)):
+def appeal_decision(
+    appeal_id: int,
+    body: AppealDecisionInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    u=Depends(principal),
+):
     role_check(u, "officer", "college_admin")
-    with connection() as c:
-        ap = c.execute("SELECT * FROM appeals WHERE id=? AND tenant_id=?", (appeal_id, u["tenant_id"])).fetchone()
-        if not ap:
-            raise HTTPException(404, "Appeal not found")
-        if ap["state"] != "open":
-            raise HTTPException(409, "Appeal already reviewed")
-        note_clean = body.note.strip()
-        note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
-        c.execute(
-            "UPDATE appeals SET state=?, reviewed_by=?, reviewed_at=?, review_note=? WHERE id=? AND tenant_id=?",
-            (body.state, u["id"], utc_now(), note_clean, appeal_id, u["tenant_id"]),
+    op = f"POST:/api/appeals/{appeal_id}/decision"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
+    now = utc_now()
+    try:
+        with connection(immediate=True) as c:
+            ap = c.execute("SELECT * FROM appeals WHERE id=? AND tenant_id=?", (appeal_id, u["tenant_id"])).fetchone()
+            if not ap:
+                raise HTTPException(404, "Appeal not found")
+            current_ver = int(ap["row_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="appeal",
+                resource_id=appeal_id,
+                operation=op,
+                u=u,
+            )
+            if ap["state"] != "open":
+                raise HTTPException(409, "Appeal already reviewed")
+            note_clean = body.note.strip()
+            note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
+            upd = c.execute(
+                "UPDATE appeals SET state=?, reviewed_by=?, reviewed_at=?, review_note=?, row_version=row_version+1 "
+                "WHERE id=? AND tenant_id=? AND state='open' AND row_version=?",
+                (body.state, u["id"], now, note_clean, appeal_id, u["tenant_id"], current_ver),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="appeal",
+                resource_id=appeal_id,
+            )
+            new_ver = current_ver + 1
+            log_event(
+                c,
+                u["tenant_id"],
+                u["id"],
+                "appeal.review",
+                {
+                    "appeal_id": appeal_id,
+                    "decision": body.state,
+                    "row_version": new_ver,
+                    "note_sha256": note_sha256,
+                    "note_len": len(note_clean),
+                },
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
         )
-        log_event(
-            c,
-            u["tenant_id"],
-            u["id"],
-            "appeal.review",
-            {"appeal_id": appeal_id, "decision": body.state, "note_sha256": note_sha256, "note_len": len(note_clean)},
-        )
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
     return {
         "status": body.state,
+        "row_version": new_ver,
         "notice": "Appeal handling does not automatically override eligibility or approve an application",
     }
 
@@ -5963,47 +6797,429 @@ def mock_history(u=Depends(principal)):
 def pending_mock_reviews(u=Depends(principal)):
     role_check(u, "reviewer", "officer", "college_admin")
     with connection() as c:
-        rows = c.execute(
-            "SELECT m.id, m.user_id, us.name AS student_name, m.role, m.aptitude_score, m.coding_score, "
-            "m.interview_status, m.weak_topics, m.created_at "
-            "FROM mocks m "
-            "JOIN users us ON us.id = m.user_id AND us.tenant_id = m.tenant_id "
-            "LEFT JOIN mock_reviews mr ON mr.mock_id = m.id "
-            "WHERE m.tenant_id=? AND mr.id IS NULL ORDER BY m.id ASC",
-            (u["tenant_id"],),
-        ).fetchall()
-    return [{**as_dict(r), "weak_topics": json.loads(r["weak_topics"])} for r in rows]
+        rows = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT m.id, m.user_id, us.name AS student_name, m.role, m.aptitude_score, m.coding_score, "
+                "m.interview_status, m.weak_topics, m.created_at "
+                "FROM mocks m "
+                "JOIN users us ON us.id = m.user_id AND us.tenant_id = m.tenant_id "
+                "LEFT JOIN mock_reviews mr ON mr.mock_id = m.id "
+                "WHERE m.tenant_id=? AND mr.id IS NULL ORDER BY m.id ASC",
+                (u["tenant_id"],),
+            ).fetchall()
+        ]
+        mock_ids = [r["id"] for r in rows]
+        coi_by_mock: dict[int, list[dict]] = {}
+        if mock_ids:
+            ph = ",".join("?" for _ in mock_ids)
+            for cr in c.execute(
+                f"SELECT d.id, d.target_id, d.reviewer_id, d.declaration_status, d.reassigned_to_reviewer_id, "
+                f"r2.name AS reassigned_to_name "
+                f"FROM reviewer_coi_declarations d "
+                f"LEFT JOIN users r2 ON r2.id = d.reassigned_to_reviewer_id AND r2.tenant_id = d.tenant_id "
+                f"WHERE d.tenant_id=? AND d.target_type='mock' AND d.target_id IN ({ph}) ORDER BY d.id ASC",
+                [u["tenant_id"], *mock_ids],
+            ):
+                coi_by_mock.setdefault(cr["target_id"], []).append(as_dict(cr))
+        out = []
+        for r in rows:
+            decls = coi_by_mock.get(r["id"], [])
+            mine = next((d for d in decls if int(d["reviewer_id"]) == u["id"]), None)
+            reassigned = next((d for d in reversed(decls) if d["declaration_status"] == "reassigned"), None)
+            pending_re = next((d for d in decls if d["declaration_status"] in ("conflict_declared", "review_declined", "reassigned_pending")), None)
+            r["weak_topics"] = json.loads(r["weak_topics"])
+            r["my_coi_status"] = mine["declaration_status"] if mine else None
+            r["coi_reassignment_status"] = (
+                "reassigned" if reassigned
+                else "reassigned_pending" if pending_re
+                else (mine["declaration_status"] if mine else "unattested")
+            )
+            r["reassigned_to_reviewer_id"] = reassigned["reassigned_to_reviewer_id"] if reassigned else None
+            r["reassigned_to_name"] = reassigned["reassigned_to_name"] if reassigned else None
+            out.append(r)
+    return out
 
 
 @app.post("/api/mocks/{mock_id}/review")
 def review_mock(mock_id: int, body: MockReviewInput, u=Depends(principal)):
     role_check(u, "reviewer", "officer", "college_admin")
+    op = f"POST:/api/mocks/{mock_id}/review"
     now = utc_now()
-    with connection() as c:
-        m = c.execute(
-            "SELECT id, user_id FROM mocks WHERE id=? AND tenant_id=?",
-            (mock_id, u["tenant_id"]),
-        ).fetchone()
-        if not m:
-            raise HTTPException(404, "Mock attempt not found")
-        if m["user_id"] == u["id"]:
-            raise HTTPException(403, "Self-review is prohibited")
-        existing = c.execute("SELECT id FROM mock_reviews WHERE mock_id=?", (mock_id,)).fetchone()
-        if existing:
-            raise HTTPException(409, "Mock attempt already reviewed")
-        c.execute(
-            "INSERT INTO mock_reviews(tenant_id, mock_id, reviewer_id, feedback, readiness_rating, reviewed_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (u["tenant_id"], mock_id, u["id"], body.feedback.strip(), body.readiness_rating, now),
+    try:
+        with connection(immediate=True) as c:
+            m = c.execute(
+                "SELECT id, user_id, interview_status FROM mocks WHERE id=? AND tenant_id=?",
+                (mock_id, u["tenant_id"]),
+            ).fetchone()
+            if not m:
+                raise HTTPException(404, "Mock attempt not found")
+            coi_meta = _enforce_and_record_reviewer_coi(
+                c,
+                target_type="mock",
+                target_id=mock_id,
+                student_id=int(m["user_id"]),
+                reviewer_user=u,
+                coi_attestation=body.coi_attestation,
+                operation=op,
+            )
+            existing = c.execute("SELECT id FROM mock_reviews WHERE mock_id=?", (mock_id,)).fetchone()
+            if existing:
+                raise HTTPException(409, "Mock attempt already reviewed")
+            c.execute(
+                "INSERT INTO mock_reviews(tenant_id, mock_id, reviewer_id, feedback, readiness_rating, reviewed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (u["tenant_id"], mock_id, u["id"], body.feedback.strip(), body.readiness_rating, now),
+            )
+            upd = c.execute(
+                "UPDATE mocks SET interview_status='human_reviewed_practice' WHERE id=? AND tenant_id=? AND interview_status<>'human_reviewed_practice'",
+                (mock_id, u["tenant_id"]),
+            )
+            if upd.rowcount != 1:
+                raise HTTPException(409, "Mock attempt already reviewed")
+            log_event(
+                c, u["tenant_id"], u["id"], "mock.reviewed",
+                {
+                    "mock_id": mock_id,
+                    "readiness_rating": body.readiness_rating,
+                    "coi_status": coi_meta["coi_status"],
+                    "coi_policy_version": coi_meta["policy_version"],
+                },
+            )
+    except _CoiViolation as exc:
+        log_security_failure(
+            tenant_id=u["tenant_id"],
+            actor_id=u["id"],
+            operation=op,
+            failure_code=exc.failure_code,
+            http_status=exc.status_code,
+            detail=f"{exc.target_type}#{exc.target_id} blocked ({exc.reason_code})",
         )
-        c.execute(
-            "UPDATE mocks SET interview_status='human_reviewed_practice' WHERE id=? AND tenant_id=?",
-            (mock_id, u["tenant_id"]),
-        )
-        log_event(c, u["tenant_id"], u["id"], "mock.reviewed", {"mock_id": mock_id, "readiness_rating": body.readiness_rating})
+        with connection() as ac:
+            log_event(
+                ac,
+                u["tenant_id"],
+                u["id"],
+                "coi.review_blocked",
+                {"target_type": exc.target_type, "target_id": exc.target_id, "reason_code": exc.reason_code},
+            )
+        raise HTTPException(exc.status_code, exc.detail)
     return {
         "mock_id": mock_id,
         "interview_status": "human_reviewed_practice",
         "readiness_rating": body.readiness_rating,
+        "coi_status": coi_meta["coi_status"],
         "disclaimer": "Practice feedback only. Does not verify any professional skill.",
+    }
+
+
+# ---------- Reviewer Conflict-of-Interest (COI) Declarations & Reassignment ----------
+
+@app.get("/api/coi/declarations")
+def list_coi_declarations(
+    target_type: Literal["evidence", "mock"] | None = None,
+    target_id: int | None = None,
+    status: str = "",
+    u=Depends(principal),
+):
+    role_check(u, "reviewer", "officer", "college_admin")
+    where = ["d.tenant_id=?"]
+    params: list = [u["tenant_id"]]
+    if u["role"] == "reviewer":
+        where.append("(d.reviewer_id=? OR d.reassigned_to_reviewer_id=?)")
+        params.extend([u["id"], u["id"]])
+    if target_type is not None:
+        where.append("d.target_type=?")
+        params.append(target_type)
+    if target_id is not None:
+        where.append("d.target_id=?")
+        params.append(target_id)
+    st_f = status.strip().lower()
+    if st_f:
+        where.append("d.declaration_status=?")
+        params.append(st_f)
+
+    with connection() as c:
+        rows = [
+            as_dict(r)
+            for r in c.execute(
+                f"""
+                SELECT d.*, rev.name AS reviewer_name, rev.role AS reviewer_role,
+                       st.name AS student_name, st.branch AS student_branch,
+                       r2.name AS reassigned_to_name, dec.name AS decided_by_name
+                FROM reviewer_coi_declarations d
+                JOIN users rev ON rev.id = d.reviewer_id AND rev.tenant_id = d.tenant_id
+                JOIN users st ON st.id = d.student_id AND st.tenant_id = d.tenant_id
+                LEFT JOIN users r2 ON r2.id = d.reassigned_to_reviewer_id AND r2.tenant_id = d.tenant_id
+                LEFT JOIN users dec ON dec.id = d.decided_by AND dec.tenant_id = d.tenant_id
+                WHERE {' AND '.join(where)}
+                ORDER BY d.id DESC
+                """,
+                params,
+            ).fetchall()
+        ]
+        for r in rows:
+            # Confidential COI rationale is strictly hidden except from officers/admins or the declaring reviewer.
+            if u["role"] == "reviewer" and int(r["reviewer_id"]) != u["id"]:
+                r.pop("rationale", None)
+        eligible = []
+        if u["role"] in ("officer", "college_admin"):
+            eligible = [
+                as_dict(r)
+                for r in c.execute(
+                    "SELECT id, name, role, branch FROM users "
+                    "WHERE tenant_id=? AND role IN ('reviewer','officer','college_admin') AND is_active=1 AND erased_at IS NULL "
+                    "ORDER BY name ASC",
+                    (u["tenant_id"],),
+                ).fetchall()
+            ]
+    return {"declarations": rows, "eligible_reviewers": eligible}
+
+
+@app.post("/api/coi/declarations", status_code=201)
+def record_coi_declaration(body: CoiDeclarationInput, response: Response, u=Depends(principal)):
+    role_check(u, "reviewer", "officer", "college_admin")
+    op = "POST:/api/coi/declarations"
+    rationale_clean = body.rationale.strip()
+    if body.declaration_status in ("conflict_declared", "review_declined"):
+        if body.conflict_reason_code == "none":
+            raise HTTPException(422, "Declare a specific conflict_reason_code when declaring a conflict or declining review")
+        if len(rationale_clean) < 8:
+            raise HTTPException(422, "Provide at least 8 characters explaining the confidential COI rationale")
+    elif body.conflict_reason_code == "unresolved_policy":
+        raise HTTPException(403, "Unresolved institutional COI policy prohibits clearing this assignment")
+
+    now = utc_now()
+    try:
+        with connection(immediate=True) as c:
+            if body.target_type == "evidence":
+                target = c.execute(
+                    "SELECT id, user_id, skill, status FROM evidence WHERE id=? AND tenant_id=?",
+                    (body.target_id, u["tenant_id"]),
+                ).fetchone()
+            else:
+                target = c.execute(
+                    "SELECT id, user_id, role FROM mocks WHERE id=? AND tenant_id=?",
+                    (body.target_id, u["tenant_id"]),
+                ).fetchone()
+            if not target:
+                raise HTTPException(404, f"{body.target_type.capitalize()} item not found")
+            student_id = int(target["user_id"])
+            if student_id == u["id"]:
+                raise _CoiViolation(
+                    403,
+                    "COI_SELF_REVIEW_BLOCKED",
+                    "Self-review is prohibited",
+                    body.target_type,
+                    body.target_id,
+                    "self_review",
+                )
+
+            existing = c.execute(
+                "SELECT * FROM reviewer_coi_declarations WHERE tenant_id=? AND target_type=? AND target_id=? AND reviewer_id=?",
+                (u["tenant_id"], body.target_type, body.target_id, u["id"]),
+            ).fetchone()
+            if existing:
+                if existing["declaration_status"] in ("conflict_declared", "review_declined", "reassigned_pending", "reassigned") and body.declaration_status == "no_known_conflict":
+                    raise HTTPException(409, "Declared COI or recusal cannot be self-cleared; an officer must reassign")
+                if existing["declaration_status"] == "reassigned":
+                    raise HTTPException(409, "COI assignment has already been reassigned by an officer")
+                new_ver = int(existing["row_version"] or 1) + 1
+                c.execute(
+                    """
+                    UPDATE reviewer_coi_declarations
+                    SET declaration_status=?, conflict_reason_code=?, rationale=?, updated_at=?, row_version=?
+                    WHERE id=? AND tenant_id=? AND reviewer_id=?
+                    """,
+                    (
+                        body.declaration_status,
+                        body.conflict_reason_code,
+                        rationale_clean,
+                        now,
+                        new_ver,
+                        existing["id"],
+                        u["tenant_id"],
+                        u["id"],
+                    ),
+                )
+                decl_id = existing["id"]
+            else:
+                new_ver = 1
+                cur = c.execute(
+                    """
+                    INSERT INTO reviewer_coi_declarations(
+                        tenant_id, target_type, target_id, student_id, reviewer_id,
+                        declaration_status, conflict_reason_code, rationale, policy_version,
+                        row_version, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'institutional_baseline_v1', 1, ?, ?)
+                    """,
+                    (
+                        u["tenant_id"],
+                        body.target_type,
+                        body.target_id,
+                        student_id,
+                        u["id"],
+                        body.declaration_status,
+                        body.conflict_reason_code,
+                        rationale_clean,
+                        now,
+                        now,
+                    ),
+                )
+                decl_id = cur.lastrowid
+
+            # Never log confidential COI rationale in audit_events; store only hash + length.
+            log_event(
+                c,
+                u["tenant_id"],
+                u["id"],
+                "coi.declaration_recorded",
+                {
+                    "declaration_id": decl_id,
+                    "target_type": body.target_type,
+                    "target_id": body.target_id,
+                    "declaration_status": body.declaration_status,
+                    "conflict_reason_code": body.conflict_reason_code,
+                    "rationale_sha256": hashlib.sha256(rationale_clean.encode("utf-8")).hexdigest(),
+                    "rationale_len": len(rationale_clean),
+                    "row_version": new_ver,
+                },
+            )
+    except _CoiViolation as exc:
+        log_security_failure(
+            tenant_id=u["tenant_id"],
+            actor_id=u["id"],
+            operation=op,
+            failure_code=exc.failure_code,
+            http_status=exc.status_code,
+            detail=f"Self-review blocked on COI declaration for {exc.target_type}#{exc.target_id}",
+        )
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
+    return {
+        "id": decl_id,
+        "target_type": body.target_type,
+        "target_id": body.target_id,
+        "declaration_status": body.declaration_status,
+        "conflict_reason_code": body.conflict_reason_code,
+        "row_version": new_ver,
+    }
+
+
+@app.post("/api/coi/declarations/{decl_id}/reassign")
+def reassign_coi_declaration(
+    decl_id: int,
+    body: CoiReassignInput,
+    response: Response,
+    if_match: str | None = Header(default=None, alias="If-Match"),
+    u=Depends(principal),
+):
+    role_check(u, "officer", "college_admin")
+    op = f"POST:/api/coi/declarations/{decl_id}/reassign"
+    expected_ver = _resolve_expected_version(if_match, body.expected_version, operation=op, u=u)
+    now = utc_now()
+    note_clean = body.note.strip()
+    try:
+        with connection(immediate=True) as c:
+            decl = c.execute(
+                "SELECT * FROM reviewer_coi_declarations WHERE id=? AND tenant_id=?",
+                (decl_id, u["tenant_id"]),
+            ).fetchone()
+            if not decl:
+                raise HTTPException(404, "COI declaration not found")
+            current_ver = int(decl["row_version"] or 1)
+            _enforce_version_match(
+                expected_ver=expected_ver,
+                current_ver=current_ver,
+                resource_type="coi_declaration",
+                resource_id=decl_id,
+                operation=op,
+                u=u,
+            )
+            if decl["declaration_status"] == "no_known_conflict":
+                raise HTTPException(409, "Cannot reassign a declaration without a declared conflict or recusal")
+
+            if body.action == "mark_pending":
+                new_status = "reassigned_pending"
+                assignee_id = None
+                assignee_name = None
+            else:
+                if body.reassigned_to_reviewer_id is None:
+                    raise HTTPException(422, "reassigned_to_reviewer_id is required when action is 'reassign'")
+                assignee_id = int(body.reassigned_to_reviewer_id)
+                if assignee_id == int(decl["student_id"]):
+                    raise HTTPException(409, "Cannot reassign review to the student being assessed")
+                if assignee_id == int(decl["reviewer_id"]):
+                    raise HTTPException(409, "Cannot reassign review back to the conflicted reviewer")
+                assignee = c.execute(
+                    "SELECT id, name, role, is_active, erased_at FROM users WHERE id=? AND tenant_id=?",
+                    (assignee_id, u["tenant_id"]),
+                ).fetchone()
+                if not assignee or not assignee["is_active"] or assignee["erased_at"] is not None:
+                    raise HTTPException(404, "Target reviewer not found or inactive")
+                if assignee["role"] not in ("reviewer", "officer", "college_admin"):
+                    raise HTTPException(422, "Target assignee must hold reviewer, officer, or college_admin role")
+                assignee_conflict = c.execute(
+                    "SELECT declaration_status FROM reviewer_coi_declarations "
+                    "WHERE tenant_id=? AND target_type=? AND target_id=? AND reviewer_id=? "
+                    "AND declaration_status IN ('conflict_declared','review_declined','reassigned_pending')",
+                    (u["tenant_id"], decl["target_type"], decl["target_id"], assignee_id),
+                ).fetchone()
+                if assignee_conflict:
+                    raise HTTPException(409, "Selected assignee also has an active COI block on this item")
+                new_status = "reassigned"
+                assignee_name = assignee["name"]
+
+            upd = c.execute(
+                """
+                UPDATE reviewer_coi_declarations
+                SET declaration_status=?, reassigned_to_reviewer_id=?, decided_by=?, decided_at=?,
+                    updated_at=?, row_version=row_version+1
+                WHERE id=? AND tenant_id=? AND row_version=?
+                """,
+                (new_status, assignee_id, u["id"], now, now, decl_id, u["tenant_id"], current_ver),
+            )
+            _assert_atomic_update(
+                upd,
+                precondition_supplied=expected_ver is not None,
+                resource_type="coi_declaration",
+                resource_id=decl_id,
+            )
+            new_ver = current_ver + 1
+            log_event(
+                c,
+                u["tenant_id"],
+                u["id"],
+                "coi.reassigned",
+                {
+                    "declaration_id": decl_id,
+                    "target_type": decl["target_type"],
+                    "target_id": decl["target_id"],
+                    "new_status": new_status,
+                    "reassigned_to_reviewer_id": assignee_id,
+                    "note_sha256": hashlib.sha256(note_clean.encode("utf-8")).hexdigest(),
+                    "row_version": new_ver,
+                },
+            )
+    except _ConcurrencyConflict as exc:
+        _record_concurrency_conflict(
+            u=u,
+            operation=op,
+            status_code=exc.status_code,
+            failure_code=exc.failure_code,
+            detail=exc.detail,
+            resource_type=exc.resource_type,
+            resource_id=exc.resource_id,
+            expected_version=expected_ver,
+        )
+        raise HTTPException(exc.status_code, exc.detail)
+    _set_etag(response, new_ver)
+    return {
+        "id": decl_id,
+        "target_type": decl["target_type"],
+        "target_id": decl["target_id"],
+        "declaration_status": new_status,
+        "reassigned_to_reviewer_id": assignee_id,
+        "reassigned_to_name": assignee_name,
+        "row_version": new_ver,
     }

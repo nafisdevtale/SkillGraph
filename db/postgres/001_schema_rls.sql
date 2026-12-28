@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS evidence (
     validity_days          INTEGER CHECK (validity_days IS NULL OR validity_days BETWEEN 30 AND 730),
     reverification_note    TEXT NOT NULL DEFAULT '',
     supersedes_evidence_id BIGINT,
+    row_version            INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
     UNIQUE (tenant_id, id),
     CHECK (verified_by IS NULL OR verified_by <> user_id),
     CHECK (supersedes_evidence_id IS NULL OR supersedes_evidence_id <> id),
@@ -153,6 +154,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     owner_officer_id         BIGINT,
     date_text                DATE NOT NULL,
     rule_version             INTEGER NOT NULL DEFAULT 1,
+    row_version              INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
     state                    TEXT NOT NULL DEFAULT 'upcoming' CHECK (state IN ('upcoming','open','closed','completed')),
     UNIQUE (tenant_id, id),
     FOREIGN KEY (tenant_id, owner_officer_id) REFERENCES users(tenant_id, id)
@@ -178,6 +180,7 @@ CREATE TABLE IF NOT EXISTS applications (
     withdrawn_at                TIMESTAMPTZ,
     reviewed_by                 BIGINT,
     reviewed_at                 TIMESTAMPTZ,
+    row_version                 INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
     UNIQUE (tenant_id, id),
     UNIQUE (tenant_id, user_id, job_id),
     FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
@@ -221,6 +224,7 @@ CREATE TABLE IF NOT EXISTS placement_schedules (
     notes               TEXT NOT NULL DEFAULT '',
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    row_version         INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
     UNIQUE (tenant_id, id),
     FOREIGN KEY (tenant_id, application_id) REFERENCES applications(tenant_id, id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
@@ -261,6 +265,7 @@ CREATE TABLE IF NOT EXISTS placement_offers (
     correction_reason     TEXT NOT NULL DEFAULT '',
     created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    row_version           INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
     UNIQUE (tenant_id, id),
     UNIQUE (tenant_id, application_id),
     FOREIGN KEY (tenant_id, application_id) REFERENCES applications(tenant_id, id) ON DELETE CASCADE,
@@ -294,6 +299,7 @@ CREATE TABLE IF NOT EXISTS appeals (
     reviewed_by BIGINT,
     reviewed_at TIMESTAMPTZ,
     review_note TEXT NOT NULL DEFAULT '',
+    row_version INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
     FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
     FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
     FOREIGN KEY (tenant_id, reviewed_by) REFERENCES users(tenant_id, id)
@@ -478,6 +484,46 @@ CREATE INDEX IF NOT EXISTS idx_sec_fail_audit_created ON security_failure_audit(
 CREATE UNIQUE INDEX IF NOT EXISTS idx_idemp_tenant_user_op_key
     ON idempotency_records(tenant_id, user_id, endpoint_key, idempotency_key);
 
+-- Batch 3: Reviewer Conflict-of-Interest (COI) declarations & enforcement
+CREATE TABLE IF NOT EXISTS reviewer_coi_declarations (
+    id                        BIGSERIAL PRIMARY KEY,
+    tenant_id                 BIGINT NOT NULL REFERENCES tenants(id),
+    target_type               TEXT NOT NULL CHECK (target_type IN ('evidence','mock')),
+    target_id                 BIGINT NOT NULL,
+    student_id                BIGINT NOT NULL,
+    reviewer_id               BIGINT NOT NULL,
+    declaration_status        TEXT NOT NULL CHECK (declaration_status IN (
+                                  'no_known_conflict','conflict_declared','review_declined',
+                                  'reassigned_pending','reassigned'
+                              )),
+    conflict_reason_code      TEXT NOT NULL DEFAULT 'none' CHECK (conflict_reason_code IN (
+                                  'none','self_review','personal_or_family',
+                                  'mentor_or_supervisor','department_policy',
+                                  'other_declared','unresolved_policy'
+                              )),
+    rationale                 TEXT NOT NULL DEFAULT '',
+    policy_version            TEXT NOT NULL DEFAULT 'institutional_baseline_v1',
+    reassigned_to_reviewer_id BIGINT,
+    decided_by                BIGINT,
+    decided_at                TIMESTAMPTZ,
+    row_version               INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+    created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (reviewer_id <> student_id),
+    CHECK (reassigned_to_reviewer_id IS NULL OR (reassigned_to_reviewer_id <> student_id AND reassigned_to_reviewer_id <> reviewer_id)),
+    UNIQUE (tenant_id, id),
+    UNIQUE (tenant_id, target_type, target_id, reviewer_id),
+    FOREIGN KEY (tenant_id, student_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, reviewer_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, reassigned_to_reviewer_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, decided_by) REFERENCES users(tenant_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_coi_decl_tenant_target
+    ON reviewer_coi_declarations(tenant_id, target_type, target_id, declaration_status);
+CREATE INDEX IF NOT EXISTS idx_coi_decl_tenant_reviewer
+    ON reviewer_coi_declarations(tenant_id, reviewer_id, declaration_status);
+
 DROP TRIGGER IF EXISTS trg_sec_fail_audit_no_update ON security_failure_audit;
 CREATE TRIGGER trg_sec_fail_audit_no_update BEFORE UPDATE ON security_failure_audit
     FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
@@ -578,7 +624,8 @@ BEGIN
         'jobs','applications','application_stage_transitions','placement_schedules','schedule_history',
         'placement_offers','offer_outcomes_audit','appeals','learning_progress',
         'learning_actions','learning_action_evidence','eligibility_decisions',
-        'consent_history','mocks','mock_reviews','audit_events','idempotency_records'
+        'consent_history','mocks','mock_reviews','audit_events','idempotency_records',
+        'reviewer_coi_declarations'
     ]
     LOOP
         EXECUTE format('ALTER TABLE skillgraph.%I ENABLE ROW LEVEL SECURITY', tbl);
@@ -600,7 +647,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     tenants, users, student_profiles, sessions, claims, evidence, evidence_attachments,
     jobs, applications, placement_schedules, placement_offers, appeals,
     learning_progress, learning_actions, learning_action_evidence,
-    consent_history, mocks, mock_reviews, idempotency_records
+    consent_history, mocks, mock_reviews, idempotency_records, reviewer_coi_declarations
 TO skillgraph_app;
 GRANT SELECT, INSERT ON
     audit_events, platform_audit_events, security_failure_audit, eligibility_decisions,
