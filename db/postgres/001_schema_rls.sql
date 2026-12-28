@@ -449,6 +449,43 @@ DROP TRIGGER IF EXISTS trg_platform_audit_no_delete ON platform_audit_events;
 CREATE TRIGGER trg_platform_audit_no_delete BEFORE DELETE ON platform_audit_events
     FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
 
+-- Milestone 8/Batch 1: Autonomous security-failure ledger & idempotency store
+CREATE TABLE IF NOT EXISTS security_failure_audit (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    BIGINT,
+    actor_id     BIGINT,
+    operation    TEXT NOT NULL,
+    failure_code TEXT NOT NULL,
+    http_status  INTEGER NOT NULL,
+    detail       TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS idempotency_records (
+    id              BIGSERIAL PRIMARY KEY,
+    tenant_id       BIGINT NOT NULL REFERENCES tenants(id),
+    user_id         BIGINT NOT NULL,
+    endpoint_key    TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    request_hash    TEXT NOT NULL,
+    status_code     INTEGER NOT NULL,
+    response_json   JSONB NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sec_fail_audit_created ON security_failure_audit(id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_idemp_tenant_user_op_key
+    ON idempotency_records(tenant_id, user_id, endpoint_key, idempotency_key);
+
+DROP TRIGGER IF EXISTS trg_sec_fail_audit_no_update ON security_failure_audit;
+CREATE TRIGGER trg_sec_fail_audit_no_update BEFORE UPDATE ON security_failure_audit
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_sec_fail_audit_no_delete ON security_failure_audit;
+CREATE TRIGGER trg_sec_fail_audit_no_delete BEFORE DELETE ON security_failure_audit
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
 DROP TRIGGER IF EXISTS trg_audit_no_update ON audit_events;
 CREATE TRIGGER trg_audit_no_update BEFORE UPDATE ON audit_events
     FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
@@ -541,7 +578,7 @@ BEGIN
         'jobs','applications','application_stage_transitions','placement_schedules','schedule_history',
         'placement_offers','offer_outcomes_audit','appeals','learning_progress',
         'learning_actions','learning_action_evidence','eligibility_decisions',
-        'consent_history','mocks','mock_reviews','audit_events'
+        'consent_history','mocks','mock_reviews','audit_events','idempotency_records'
     ]
     LOOP
         EXECUTE format('ALTER TABLE skillgraph.%I ENABLE ROW LEVEL SECURITY', tbl);
@@ -563,14 +600,14 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     tenants, users, student_profiles, sessions, claims, evidence, evidence_attachments,
     jobs, applications, placement_schedules, placement_offers, appeals,
     learning_progress, learning_actions, learning_action_evidence,
-    consent_history, mocks, mock_reviews
+    consent_history, mocks, mock_reviews, idempotency_records
 TO skillgraph_app;
 GRANT SELECT, INSERT ON
-    audit_events, platform_audit_events, eligibility_decisions,
+    audit_events, platform_audit_events, security_failure_audit, eligibility_decisions,
     application_stage_transitions, schedule_history, offer_outcomes_audit
 TO skillgraph_app;
 REVOKE UPDATE, DELETE, TRUNCATE ON
-    audit_events, platform_audit_events, eligibility_decisions,
+    audit_events, platform_audit_events, security_failure_audit, eligibility_decisions,
     application_stage_transitions, schedule_history, offer_outcomes_audit
 FROM skillgraph_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA skillgraph TO skillgraph_app;

@@ -1170,6 +1170,71 @@ def _migration_007_placement_orchestration_engine(c: sqlite3.Connection) -> None
     )
 
 
+def _migration_008_security_audit_and_ops_hardening(c: sqlite3.Connection) -> None:
+    """Batch 1: autonomous security-failure audit ledger and tenant-isolated idempotency store."""
+    c.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS security_failure_audit (
+            id           INTEGER PRIMARY KEY,
+            tenant_id    INTEGER,
+            actor_id     INTEGER,
+            operation    TEXT NOT NULL,
+            failure_code TEXT NOT NULL,
+            http_status  INTEGER NOT NULL,
+            detail       TEXT NOT NULL DEFAULT '',
+            created_at   TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS idempotency_records (
+            id              INTEGER PRIMARY KEY,
+            tenant_id       INTEGER NOT NULL REFERENCES tenants(id),
+            user_id         INTEGER NOT NULL REFERENCES users(id),
+            endpoint_key    TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            request_hash    TEXT NOT NULL,
+            status_code     INTEGER NOT NULL,
+            response_json   TEXT NOT NULL,
+            created_at      TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sec_fail_audit_created
+            ON security_failure_audit(id DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_idemp_tenant_user_op_key
+            ON idempotency_records(tenant_id, user_id, endpoint_key, idempotency_key);
+
+        CREATE TRIGGER IF NOT EXISTS trg_sec_fail_audit_no_update
+        BEFORE UPDATE ON security_failure_audit
+        BEGIN
+            SELECT RAISE(ABORT, 'SECURITY_AUDIT_IMMUTABLE');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_sec_fail_audit_no_delete
+        BEFORE DELETE ON security_failure_audit
+        BEGIN
+            SELECT RAISE(ABORT, 'SECURITY_AUDIT_IMMUTABLE');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_idemp_tenant_iso_ins
+        BEFORE INSERT ON idempotency_records
+        BEGIN
+            SELECT RAISE(ABORT, 'TENANT_ISOLATION_VIOLATION')
+            WHERE NOT EXISTS (
+                SELECT 1 FROM users WHERE id = NEW.user_id AND tenant_id = NEW.tenant_id
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_idemp_tenant_iso_upd
+        BEFORE UPDATE ON idempotency_records
+        BEGIN
+            SELECT RAISE(ABORT, 'TENANT_ISOLATION_VIOLATION')
+            WHERE NOT EXISTS (
+                SELECT 1 FROM users WHERE id = NEW.user_id AND tenant_id = NEW.tenant_id
+            );
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "001_legacy_baseline", _migration_001_legacy_baseline),
     (2, "002_production_hardening_and_triggers", _migration_002_production_hardening),
@@ -1178,6 +1243,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (5, "005_academic_verification_and_explainable_matching", _migration_005_academic_verification_and_explainable_matching),
     (6, "006_skill_gap_closure_and_decision_history", _migration_006_skill_gap_closure_and_decision_history),
     (7, "007_placement_orchestration_engine", _migration_007_placement_orchestration_engine),
+    (8, "008_security_audit_and_ops_hardening", _migration_008_security_audit_and_ops_hardening),
 ]
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from .config import load_settings
 from .migrations import apply_migrations
-from .security import pw_check, pw_hash, pw_needs_rehash  # noqa: F401 (re-exported)
+from .security import log_structured, pw_check, pw_hash, pw_needs_rehash  # noqa: F401 (re-exported)
 
 DB = Path(os.environ.get("SKILLGRAPH_DB", str(Path(__file__).resolve().parents[1] / "skillgraph.db")))
 UPLOAD_DIR = Path(os.environ.get("SKILLGRAPH_UPLOAD_DIR", str(Path(__file__).resolve().parents[1] / "uploads")))
@@ -127,6 +128,106 @@ def verify_platform_audit(c) -> dict:
         "events_checked": len(events),
         "failed_event_ids": failures,
         "limitation": "Database administrators can rewrite all records and recalculate hashes; not externally anchored",
+    }
+
+
+def log_security_failure(
+    *,
+    tenant_id: int | None,
+    actor_id: int | None,
+    operation: str,
+    failure_code: str,
+    http_status: int,
+    detail: str = "",
+) -> None:
+    """Best-effort isolated failure-audit sink surviving rolled-back business transactions."""
+    stamp = utc_now()
+    safe_detail = (detail or "")[:300]
+    try:
+        DB.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(DB), timeout=5)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "INSERT INTO security_failure_audit(tenant_id, actor_id, operation, failure_code, http_status, detail, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (tenant_id, actor_id, operation[:120], failure_code[:80], int(http_status), safe_detail, stamp),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as exc:
+        log_structured(
+            "warning",
+            "security.failure_audit_fallback",
+            operation=operation,
+            failure_code=failure_code,
+            http_status=http_status,
+            error_type=type(exc).__name__,
+        )
+
+
+def compute_merkle_root(digests: list[str]) -> str:
+    """Deterministic binary SHA-256 Merkle root over ordered event digests."""
+    if not digests:
+        return hashlib.sha256(b"EMPTY_AUDIT_STREAM").hexdigest()
+    level = [d.encode("ascii") for d in digests]
+    while len(level) > 1:
+        if len(level) % 2 == 1:
+            level.append(level[-1])
+        nxt: list[bytes] = []
+        for i in range(0, len(level), 2):
+            nxt.append(hashlib.sha256(level[i] + b":" + level[i + 1]).hexdigest().encode("ascii"))
+        level = nxt
+    return level[0].decode("ascii")
+
+
+def build_audit_checkpoint(
+    events: list[dict],
+    *,
+    scope: str,
+    integrity: str,
+    secret_key: str,
+    tenant_id: int | None = None,
+) -> dict:
+    """Build a verifiable cryptographic checkpoint bundle (exportable off-host)."""
+    ordered = sorted(events, key=lambda e: int(e["id"]))
+    digests = [str(e["digest"]) for e in ordered]
+    body = {
+        "checkpoint_version": "1.0",
+        "scope": scope,
+        "tenant_id": tenant_id,
+        "integrity": integrity,
+        "events_checked": len(ordered),
+        "first_event_id": int(ordered[0]["id"]) if ordered else None,
+        "last_event_id": int(ordered[-1]["id"]) if ordered else None,
+        "last_digest": digests[-1] if digests else "GENESIS",
+        "merkle_root_sha256": compute_merkle_root(digests),
+        "generated_at": utc_now(),
+        "external_anchoring_status": "PENDING_GOVERNANCE_DECISION_HO11",
+    }
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    sig = hmac.new(secret_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {**body, "checkpoint_hmac_sha256": sig}
+
+
+def verify_audit_checkpoint(checkpoint: dict, secret_key: str, events: list[dict] | None = None) -> dict:
+    """Verify HMAC signature (and optional Merkle root against raw events) of an exported checkpoint."""
+    provided_sig = str(checkpoint.get("checkpoint_hmac_sha256") or "")
+    body = {k: v for k, v in checkpoint.items() if k != "checkpoint_hmac_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    expected_sig = hmac.new(secret_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    hmac_ok = bool(provided_sig) and hmac.compare_digest(provided_sig, expected_sig)
+    merkle_ok = None
+    if events is not None:
+        ordered = sorted(events, key=lambda e: int(e["id"]))
+        merkle_ok = compute_merkle_root([str(e["digest"]) for e in ordered]) == checkpoint.get("merkle_root_sha256")
+    return {
+        "valid": hmac_ok and (merkle_ok is not False),
+        "hmac_valid": hmac_ok,
+        "merkle_valid": merkle_ok,
+        "events_checked": checkpoint.get("events_checked"),
+        "scope": checkpoint.get("scope"),
     }
 
 

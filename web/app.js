@@ -2,7 +2,7 @@
 const root = document.getElementById('root');
 const toastBox = document.getElementById('toast');
 let csrfToken = '';
-let me = null, view = 'overview', authMode = 'login', quizPage = 0, quizAnswers = {}, quizQuestions = [];
+let me = null, view = 'overview', authMode = 'login', quizPage = 0, quizAnswers = {}, quizQuestions = [], mockRole = 'backend';
 let jobFilters = { opportunity_kind: '', state: '', skill: '', eligibility_status: '' };
 let reviewFilters = { status: 'submitted', skill: '' };
 let recruiterFilters = { skill: '', branch: '', graduation_year: '' };
@@ -53,6 +53,7 @@ function clearSession() {
   me = null;
   quizAnswers = {};
   quizQuestions = [];
+  mockRole = 'backend';
   selectedDossier = null;
   jobFilters = { opportunity_kind: '', state: '', skill: '', eligibility_status: '' };
   reviewFilters = { status: 'submitted', skill: '' };
@@ -74,29 +75,40 @@ function empty(msg) { return `<div class="empty">${esc(msg)}</div>`; }
 function percent(num, den) { return den ? Math.round(100 * num / den) : 0; }
 function spark(label, yes, total) { return `<div class="listitem"><div class="row spread"><span class="strong">${esc(label)}</span><span class="muted small">${yes}/${total} verified</span></div><div class="skillbar"><span style="width:${percent(yes, total)}%"></span></div></div>`; }
 
+function renderNotificationsPanel(notifs) {
+  const items = notifs?.items || [];
+  return panel(
+    'Action alerts & expiring checks',
+    items.length ? `${items.length} item(s) requiring attention` : 'No urgent action alerts right now',
+    items.length
+      ? items.map(it => `<div class="listitem"><div class="row spread"><div><strong>${esc(it.title)}</strong><p>${esc(it.detail)}</p></div><div class="row">${badge(it.severity)}${it.target_view ? button('Open', 'goto', `data-target="${esc(it.target_view)}"`, 'ghost') : ''}</div></div></div>`).join('')
+      : '<div class="alert good">All scheduled acknowledgements, skill expiries, and pending queues are clear.</div>'
+  );
+}
+
 function navItems() {
   if (me.role === 'student') {
-    return [['overview', '◈', 'Overview'], ['profile', '◇', 'Skill passport'], ['gaps', '◎', 'Skill-gap closure'], ['jobs', '⌁', 'Opportunities'], ['placement', '▣', 'Placement hub'], ['mock', '▤', 'Practice rounds'], ['privacy', '◎', 'Consent & privacy']];
+    return [['overview', '◈', 'Overview'], ['profile', '◇', 'Skill passport'], ['gaps', '◎', 'Skill-gap closure'], ['jobs', '⌁', 'Opportunities'], ['placement', '▣', 'Placement hub'], ['mock', '▤', 'Practice rounds'], ['privacy', '◎', 'Consent & privacy'], ['security', '⛨', 'Account & security']];
   }
   if (me.role === 'reviewer') {
-    return [['overview', '◈', 'Overview'], ['reviews', '◇', 'Evidence reviews'], ['mock-reviews', '▤', 'Mock reflections']];
+    return [['overview', '◈', 'Overview'], ['reviews', '◇', 'Evidence reviews'], ['mock-reviews', '▤', 'Mock reflections'], ['security', '⛨', 'Account & security']];
   }
   if (me.role === 'college_admin') {
-    return [['overview', '◈', 'Overview'], ['reviews', '◇', 'Evidence reviews'], ['mock-reviews', '▤', 'Mock reflections'], ['drives', '▣', 'Drives & rules'], ['applications', '⌁', 'Applications & appeals'], ['users', '⊞', 'College users'], ['audit', '◎', 'Governance']];
+    return [['overview', '◈', 'Overview'], ['reviews', '◇', 'Evidence reviews'], ['mock-reviews', '▤', 'Mock reflections'], ['drives', '▣', 'Drives & rules'], ['applications', '⌁', 'Applications & appeals'], ['users', '⊞', 'College users'], ['audit', '◎', 'Governance'], ['security', '⛨', 'Account & security']];
   }
   if (me.role === 'officer') {
-    return [['overview', '◈', 'Overview'], ['reviews', '◇', 'Evidence reviews'], ['mock-reviews', '▤', 'Mock reflections'], ['drives', '▣', 'Drives & rules'], ['applications', '⌁', 'Applications & appeals'], ['audit', '◎', 'Governance']];
+    return [['overview', '◈', 'Overview'], ['reviews', '◇', 'Evidence reviews'], ['mock-reviews', '▤', 'Mock reflections'], ['drives', '▣', 'Drives & rules'], ['applications', '⌁', 'Applications & appeals'], ['audit', '◎', 'Governance'], ['security', '⛨', 'Account & security']];
   }
   if (me.role === 'platform_admin') {
-    return [['overview', '◈', 'Platform overview'], ['tenants', '▣', 'College tenants'], ['platform-audit', '◎', 'Platform audit']];
+    return [['overview', '◈', 'Platform overview'], ['tenants', '▣', 'College tenants'], ['platform-audit', '◎', 'Platform audit'], ['security', '⛨', 'Account & security']];
   }
-  return [['overview', '◈', 'Overview'], ['candidates', '◇', 'Verified candidates']];
+  return [['overview', '◈', 'Overview'], ['candidates', '◇', 'Verified candidates'], ['security', '⛨', 'Account & security']];
 }
 
 function shell(content) {
   const names = {
     overview: 'Overview', profile: 'Skill passport', gaps: 'Skill-gap closure', jobs: 'Career opportunities', placement: 'Placement hub',
-    mock: 'Practice assessment', privacy: 'Privacy controls', reviews: 'Evidence verification',
+    mock: 'Practice assessment', privacy: 'Privacy controls', security: 'Account & security', reviews: 'Evidence verification',
     'mock-reviews': 'Mock reflection reviews', drives: 'Campus drives',
     applications: 'Applications and appeals', users: 'College user provisioning',
     audit: 'Governance audit', candidates: 'Candidate discovery', tenants: 'College tenants', 'platform-audit': 'Platform audit log',
@@ -121,20 +133,22 @@ async function loginPage() {
 }
 
 async function studentOverview() {
-  const [p, jobs, mocks, applications] = await Promise.all([api('/me/profile'), api('/jobs'), api('/mock/history'), api('/applications')]);
+  const [p, jobs, mocks, applications, notifs] = await Promise.all([api('/me/profile'), api('/jobs'), api('/mock/history'), api('/applications'), api('/notifications')]);
   const verified = p.skills.filter(x => x.state === 'verified').length;
   const pending = p.evidence.filter(x => x.status === 'submitted').length;
   let body = `<div class="banner"><div><div class="eyebrow">Your evidence to opportunity journey</div><h2>Build skills that can be independently demonstrated.</h2><p>Claimed skills are not verified automatically. Add evidence, attach supporting files, seek a reviewer's practical assessment, then compare your verified profile against versioned job requirements.</p><div style="margin-top:16px">${button('View skill passport', 'goto', 'data-target="profile"', '')}</div></div><div class="symbol">◈</div></div>`;
   body += `<div class="grid stats">${metric('Skill claims', p.skills.length, 'All declared competencies')}${metric('Verified skills', verified, 'Assessed and unexpired')}${metric('Evidence to review', pending, 'Awaiting authorised evaluator')}${metric('Practice reports', mocks.length, 'Educational practice only')}</div>`;
+  body += `<div style="margin-top:18px">${renderNotificationsPanel(notifs)}</div>`;
   body += `<div class="grid cols-2" style="margin-top:18px">${panel('My competency states', 'Evidence does not equal independent verification', p.skills.length ? `<div class="table-wrap"><table><thead><tr><th>Competency</th><th>State</th><th>Evidence</th></tr></thead><tbody>${p.skills.map(s => `<tr><td class="strong">${esc(s.name)}</td><td>${badge(s.state)}</td><td>${s.evidence_ids.length} item(s)</td></tr>`).join('')}</tbody></table></div>` : empty('No skill claims yet'), button('Manage proof', 'goto', 'data-target="profile"'))}${panel('Upcoming opportunities', 'Live rules, explicit reasoning, no secret matching score', jobs.map(j => `<div class="listitem"><strong>${esc(j.title)}</strong><p>${esc(j.company)} · ${esc(j.date_text)} · Rule v${j.rule_version}</p><div class="row" style="margin-top:10px">${j.required_skills.map(s => badge(s)).join('')}</div></div>`).join('') || empty('No drives'), button('Check eligibility', 'goto', 'data-target="jobs"'))}</div>`;
   body += `<div class="grid cols-equal" style="margin-top:18px">${panel('Placement workflow', 'Decisions remain reviewable', `<div class="stack">${applications.length ? applications.slice(0, 4).map(a => `<div class="row spread"><div><b>${esc(a.title)}</b><p>${esc(a.company)}</p></div>${badge(a.status)}</div>`).join('') : empty('No applications yet')}</div>`)}${panel('Recommended next action', 'Proof-first progression', pending ? `<div class="alert">You have ${pending} submitted evidence item(s). A reviewer can assess them using a scored practical rubric before any skill becomes verified.</div>` : verified ? `<div class="alert good">You have verified competency evidence. Compare it against a target job and submit an application if rules are satisfied.</div>` : `<div class="alert">Choose a skill and attach project or lab evidence. A file or repository alone does not establish authorship or competence.</div>`)}</div>`;
   return body;
 }
 
 async function studentProfile() {
-  const p = await api('/me/profile');
+  const [p, tax] = await Promise.all([api('/me/profile'), api('/skills/taxonomy')]);
   const d = p.profile_details || {};
   const st = p.student || {};
+  const domainsList = (tax.domains || []).join(', ');
   const attHtml = e => {
     const atts = e.attachments || [];
     const list = atts.map(a => `<div class="sub">${button(`Download ${a.original_filename}`, 'download-att', `data-eid="${e.id}" data-aid="${a.id}" data-name="${esc(a.original_filename)}"`, 'ghost')} (${Math.ceil(a.size_bytes / 1024)} KB)</div>`).join('');
@@ -149,7 +163,7 @@ async function studentProfile() {
   return `<div class="page-intro"><p>This passport distinguishes your assertions from observed artifacts and independently assessed competencies. Academic metrics (CGPA/backlogs) are college-verified and read-only. Verification expires after one year. Allowed attachments: PDF, PNG, JPG, TXT, MD, CSV, JSON (max 5 MB, signature-verified).</p></div>
   <div class="grid stats">${metric('Claimed', p.skills.filter(s => s.state === 'claimed').length, 'No evidence')}${metric('Evidence linked', p.skills.filter(s => s.state === 'evidence-linked').length, 'Not yet independently verified')}${metric('Verified', p.skills.filter(s => s.state === 'verified').length, 'Reviewer scored')}${metric('Evidence items', p.evidence.length, 'Auditable submissions')}</div>
   <div style="margin-top:18px">${panel('Profile & academic standing', 'College-verified CGPA/backlogs are read-only; edit your career profile below', `<div class="row" style="margin-bottom:14px"><span class="chip">Branch: ${esc(st.branch || '—')}</span>${academicBadges}</div><form class="form" data-form="update-profile"><div class="form inline"><label>Roll number<input name="roll_number" maxlength="40" value="${esc(d.roll_number || '')}" placeholder="e.g. CS2027-014"></label><label>Graduation year<input name="graduation_year" type="number" min="2020" max="2040" value="${esc(d.graduation_year ?? '')}" placeholder="e.g. 2027"></label></div><label>Headline<input name="headline" maxlength="140" value="${esc(d.headline || '')}" placeholder="e.g. Backend Engineering Student"></label><label>HTTPS portfolio URL (optional)<input name="portfolio_url" type="url" value="${esc(d.portfolio_url || '')}" placeholder="https://..."></label><label>Target roles (comma separated, up to 6)<input name="target_roles" value="${esc((d.target_roles || []).join(', '))}" placeholder="e.g. Backend Developer, Data Engineer"></label><label>Short bio<textarea name="bio" maxlength="800" placeholder="Describe the technical work you enjoy and are building proof for">${esc(d.bio || '')}</textarea></label><button class="button secondary" type="submit">Save profile</button></form>`)}</div>
-  <div class="grid cols-2" style="margin-top:18px">${panel('Evidence-backed profile', 'Every competency shows a verifiable state', p.skills.length ? `<div class="table-wrap"><table><thead><tr><th>Skill</th><th>Status</th><th>Evidence</th></tr></thead><tbody>${p.skills.map(s => `<tr><td class="strong">${esc(s.name)}</td><td>${badge(s.state)}</td><td>${s.evidence_ids.map(id => '#' + id).join(', ') || '—'}</td></tr>`).join('')}</tbody></table></div>` : empty('No claimed skills'), button('Make printable resume', 'resume-print'))}${panel('Submit additional proof', 'Submission is not certification', `<form class="form" data-form="evidence"><label>Competency<input name="skill" required placeholder="e.g. SQL"></label><label>Evidence type<select name="kind"><option value="project">Engineering project</option><option value="lab">Practical lab</option><option value="test">Assessment result</option><option value="mentor_attestation">Mentor attestation</option><option value="certificate">Certificate</option><option value="github">GitHub link (consent required)</option></select></label><label>Evidence title<input name="title" required minlength="4" placeholder="e.g. API with database tests"></label><label>HTTPS source URL (optional)<input name="source_url" type="url" placeholder="https://..."></label><label>What does this evidence show?<textarea name="details" placeholder="Explain the work and limitations; no automatic authorship inference"></textarea></label><button class="button" type="submit">Submit for review</button></form>`)}</div>
+  <div class="grid cols-2" style="margin-top:18px">${panel('Evidence-backed profile', `Domains: ${esc(domainsList || 'General')}`, p.skills.length ? `<div class="table-wrap"><table><thead><tr><th>Skill & Domain</th><th>Status</th><th>Evidence</th></tr></thead><tbody>${p.skills.map(s => `<tr><td><div class="strong">${esc(s.name)}</div><div class="sub">${esc(s.domain || 'General / Custom')}</div></td><td>${badge(s.state)}</td><td>${s.evidence_ids.map(id => '#' + id).join(', ') || '—'}</td></tr>`).join('')}</tbody></table></div>` : empty('No claimed skills'), button('Make printable resume', 'resume-print'))}${panel('Submit additional proof', 'Submission is not certification', `<form class="form" data-form="evidence"><label>Competency<input name="skill" required placeholder="e.g. SQL"></label><label>Evidence type<select name="kind"><option value="project">Engineering project</option><option value="lab">Practical lab</option><option value="test">Assessment result</option><option value="mentor_attestation">Mentor attestation</option><option value="certificate">Certificate</option><option value="github">GitHub link (consent required)</option></select></label><label>Evidence title<input name="title" required minlength="4" placeholder="e.g. API with database tests"></label><label>HTTPS source URL (optional)<input name="source_url" type="url" placeholder="https://..."></label><label>What does this evidence show?<textarea name="details" placeholder="Explain the work and limitations; no automatic authorship inference"></textarea></label><button class="button" type="submit">Submit for review</button></form>`)}</div>
   <div style="margin-top:18px">${panel('Artifact trail', 'Unreviewed submitted evidence may be withdrawn; reviewed records stay immutable', p.evidence.length ? `<div class="table-wrap"><table><thead><tr><th>Evidence</th><th>Skill / Type</th><th>Review state</th><th>Assessor note</th></tr></thead><tbody>${p.evidence.map(e => { const href = safeHref(e.source_url); return `<tr><td><div class="strong">#${e.id} · ${esc(e.title)}</div><div class="sub">${esc(e.details)}</div>${href ? `<a class="sub" target="_blank" rel="noopener noreferrer" href="${esc(href)}">Open source reference</a>` : ''}${attHtml(e)}</td><td>${esc(e.skill)}<div class="sub">${esc(e.kind)}</div></td><td>${badge(e.status)}${e.status === 'submitted' ? `<div style="margin-top:8px">${button('Withdraw', 'withdraw-evidence', `data-id="${e.id}"`, 'ghost')}</div>` : ''}</td><td>${esc(e.review_note || 'No independent review yet')}${e.rubric_json && e.status === 'verified' ? `<div class="sub">Rubric: ${esc(e.rubric_json)}</div>` : ''}</td></tr>`; }).join('')}</tbody></table></div>` : empty('No evidence items'))}</div>`;
 }
 
@@ -237,22 +251,24 @@ async function studentJobs() {
 }
 
 async function studentPrivacy() {
-  return `<div class="page-intro"><p>Control who receives your information, change your password, export your personal data, or request account erasure. AI agents are disabled and do not process your records.</p></div><div class="grid cols-equal">${panel('Your consent choices', 'Updates are recorded in immutable consent history', `<form class="form" data-form="consent"><label class="checkrow"><input name="github_consent" type="checkbox" ${me.github_consent ? 'checked' : ''}><span>Permit read-only public GitHub metadata import</span></label><label class="checkrow"><input name="share_with_recruiters" type="checkbox" ${me.share_with_recruiters ? 'checked' : ''}><span>Include my verified skill profile in recruiter searches</span></label><div class="alert">Withdrawing GitHub consent deletes imported GitHub evidence records; independently submitted non-GitHub evidence is retained.</div><button class="button" type="submit">Save privacy preferences</button></form>`)}${panel('Import a public repository', 'Optional read-only GitHub API metadata call', `<form class="form" data-form="github"><label>Public GitHub repository URL<input name="url" placeholder="https://github.com/owner/repo" required></label><p class="small">Server retrieves repository metadata only. It creates submitted evidence, not verified competency.</p><button class="button secondary" type="submit" ${!me.github_consent ? 'disabled' : ''}>Import metadata as unverified evidence</button></form>`)}</div><div class="grid cols-equal" style="margin-top:18px">${panel('Account security', 'Changing your password revokes all other active sessions', `<form class="form" data-form="change-password"><label>Current password<input name="current_password" type="password" required></label><label>New password (10+ chars, upper, lower, digit, symbol)<input name="new_password" type="password" minlength="10" required></label><button class="button secondary" type="submit">Update password</button></form><div class="divider"></div>${button('Sign out all devices', 'logout-all', '', 'ghost')}`)}${panel('Data export & erasure', 'Export your JSON record or permanently erase personal data', `<div class="stack">${button('Download my data (JSON)', 'export-data', '', 'secondary')}<div class="divider"></div><form class="form" data-form="erasure"><label>Confirm current password<input name="password" type="password" required></label><label>Type DELETE_MY_PERSONAL_DATA<input name="confirmation" required placeholder="DELETE_MY_PERSONAL_DATA"></label><button class="button ghost" type="submit">Erase my personal data</button></form></div>`)}</div>`;
+  const [consentData, notice] = await Promise.all([api('/me/consent-history'), api('/privacy/notice')]);
+  const ch = consentData.history || [];
+  return `<div class="page-intro"><p>${esc(notice.summary)} Notice version: <code>${esc(notice.notice_version)}</code> (Legal/minor DPDP sign-off: <strong>${esc(notice.legal_signoff_status)}</strong>).</p></div><div class="grid cols-equal">${panel('Your consent choices', 'Updates are recorded in immutable consent history', `<form class="form" data-form="consent"><label class="checkrow"><input name="github_consent" type="checkbox" ${me.github_consent ? 'checked' : ''}><span>Permit read-only public GitHub metadata import</span></label><label class="checkrow"><input name="share_with_recruiters" type="checkbox" ${me.share_with_recruiters ? 'checked' : ''}><span>Include my verified skill profile in recruiter searches</span></label><div class="alert">Withdrawing GitHub consent deletes imported GitHub evidence records; independently submitted non-GitHub verified evidence is retained.</div><button class="button" type="submit">Save privacy preferences</button></form>`)}${panel('Import a public repository', 'Optional read-only GitHub API metadata call', `<form class="form" data-form="github"><label>Public GitHub repository URL<input name="url" placeholder="https://github.com/owner/repo" required></label><p class="small">Server retrieves repository metadata only. It creates submitted evidence, not verified competency.</p><button class="button secondary" type="submit" ${!me.github_consent ? 'disabled' : ''}>Import metadata as unverified evidence</button></form>`)}</div><div class="grid cols-equal" style="margin-top:18px">${panel('Immutable consent history', 'Recent consent grants & withdrawals', ch.length ? `<div class="table-wrap"><table><thead><tr><th>Consent type</th><th>State</th><th>Recorded (UTC)</th></tr></thead><tbody>${ch.map(row => `<tr><td>${esc(row.consent_type)}</td><td>${row.granted ? badge('granted') : badge('withdrawn')}</td><td class="small">${esc(row.recorded_at)}</td></tr>`).join('')}</tbody></table></div>` : empty('No consent updates recorded yet'))}${panel('Data export & erasure', 'Export your JSON record or permanently erase personal data & snapshots', `<div class="stack">${button('Download my data (JSON)', 'export-data', '', 'secondary')}<div class="divider"></div><form class="form" data-form="erasure"><label>Confirm current password<input name="password" type="password" required></label><label>Type DELETE_MY_PERSONAL_DATA<input name="confirmation" required placeholder="DELETE_MY_PERSONAL_DATA"></label><button class="button ghost" type="submit">Erase my personal data</button></form></div>`)}</div>`;
 }
 
 async function studentMock() {
   if (!quizQuestions.length) {
-    const q = await api('/mock/questions');
+    const q = await api('/mock/questions' + qs({ role: mockRole }));
     quizQuestions = q.questions;
   }
   const hist = await api('/mock/history');
   const start = quizPage * 5, end = Math.min(start + 5, quizQuestions.length), slice = quizQuestions.slice(start, end);
-  return `<div class="page-intro"><p>Practice only. Aptitude has 30 deterministic questions; the two coding items are knowledge checks, not executable programming assessments. Interview reflections are reviewed by humans, not AI.</p></div><div class="grid cols-2">${panel('Practice session', '32 questions · 30 aptitude + 2 technical reasoning', `<div class="row spread" style="margin-bottom:14px"><span class="chip">Questions ${start + 1}–${end} / ${quizQuestions.length}</span><span class="chip">Answered ${Object.keys(quizAnswers).length}</span></div>${slice.map(q => `<div class="qitem"><strong>${esc(q.id.toUpperCase())}. ${esc(q.question)}</strong><div class="choices">${q.choices.map(choice => `<label class="choice"><input data-answer="${esc(q.id)}" value="${esc(choice)}" type="radio" name="${esc(q.id)}" ${quizAnswers[q.id] === choice ? 'checked' : ''}>${esc(choice)}</label>`).join('')}</div></div>`).join('')}<div class="row spread"><button class="button secondary" data-action="quiz-prev" ${quizPage === 0 ? 'disabled' : ''}>Previous</button><button class="button secondary" data-action="quiz-next" ${end === quizQuestions.length ? 'disabled' : ''}>Next 5</button></div><div class="divider"></div><form data-form="mock" class="form"><label>Target role<input name="role" value="backend" required></label><label>Interview reflection (human-reviewed)<textarea name="interview_reflection" minlength="12" required placeholder="Briefly describe how you would approach a role-specific technical question."></textarea></label><button class="button" type="submit">Submit practice report</button></form><div id="mock-result" style="margin-top:12px"></div>`)}${panel('Recent attempts', 'Practice scores are never verified competencies', hist.length ? hist.map(h => `<div class="listitem"><strong>${esc(h.role)}</strong> ${badge(h.interview_status)}<div class="sub">${esc(h.created_at)}</div><div style="margin-top:9px">Aptitude: ${h.aptitude_score}/30 · Reasoning: ${h.coding_score}/20</div><p>Weak topics: ${esc(h.weak_topics.join(', ') || 'None recorded')}</p>${h.reviewer_feedback ? `<div class="alert good" style="margin-top:8px">Reviewer feedback (${h.readiness_rating}/4): ${esc(h.reviewer_feedback)}</div>` : ''}</div>`).join('') : empty('Complete a practice set to see reports'))}</div>`;
+  return `<div class="page-intro"><p>Practice only. Aptitude has 30 deterministic questions; the two coding items are role-scoped reasoning checks, not executable programming assessments. Interview reflections are reviewed by humans, not AI.</p></div><div class="grid cols-2">${panel('Practice session', '32 questions · 30 aptitude + 2 role-scoped reasoning checks', `<form class="form" data-form="set-mock-role" style="margin-bottom:14px"><div class="form inline"><label>Question bank track<select name="mock_role"><option value="backend" ${mockRole === 'backend' ? 'selected' : ''}>Backend</option><option value="fullstack" ${mockRole === 'fullstack' ? 'selected' : ''}>Full stack</option><option value="embedded" ${mockRole === 'embedded' ? 'selected' : ''}>Embedded systems</option><option value="data" ${mockRole === 'data' ? 'selected' : ''}>Data & SQL</option></select></label><div style="display:flex;align-items:end">${'<button class="button secondary" type="submit">Load role track</button>'}</div></div></form><div class="row spread" style="margin-bottom:14px"><span class="chip">Questions ${start + 1}–${end} / ${quizQuestions.length}</span><span class="chip">Answered ${Object.keys(quizAnswers).length}</span></div>${slice.map(q => `<div class="qitem"><strong>${esc(q.id.toUpperCase())}. ${esc(q.question)}</strong><div class="choices">${q.choices.map(choice => `<label class="choice"><input data-answer="${esc(q.id)}" value="${esc(choice)}" type="radio" name="${esc(q.id)}" ${quizAnswers[q.id] === choice ? 'checked' : ''}>${esc(choice)}</label>`).join('')}</div></div>`).join('')}<div class="row spread"><button class="button secondary" data-action="quiz-prev" ${quizPage === 0 ? 'disabled' : ''}>Previous</button><button class="button secondary" data-action="quiz-next" ${end === quizQuestions.length ? 'disabled' : ''}>Next 5</button></div><div class="divider"></div><form data-form="mock" class="form"><label>Target role<input name="role" value="${esc(mockRole)}" required></label><label>Interview reflection (human-reviewed)<textarea name="interview_reflection" minlength="12" required placeholder="Briefly describe how you would approach a role-specific technical question."></textarea></label><button class="button" type="submit">Submit practice report</button></form><div id="mock-result" style="margin-top:12px"></div>`)}${panel('Recent attempts', 'Practice scores are never verified competencies', hist.length ? hist.map(h => `<div class="listitem"><strong>${esc(h.role)}</strong> ${badge(h.interview_status)}<div class="sub">${esc(h.created_at)}</div><div style="margin-top:9px">Aptitude: ${h.aptitude_score}/30 · Reasoning: ${h.coding_score}/20</div><p>Weak topics: ${esc(h.weak_topics.join(', ') || 'None recorded')}</p>${h.reviewer_feedback ? `<div class="alert good" style="margin-top:8px">Reviewer feedback (${h.readiness_rating}/4): ${esc(h.reviewer_feedback)}</div>` : ''}</div>`).join('') : empty('Complete a practice set to see reports'))}</div>`;
 }
 
 async function reviewerOverview() {
-  const [students, pendingEv, pendingMocks] = await Promise.all([api('/students'), api('/reviews/evidence?status=submitted&limit=200'), api('/mocks/pending-reviews')]);
-  return `<div class="banner"><div><div class="eyebrow">Independent reviewer workspace</div><h2>Human assessment with transparent rubrics.</h2><p>Review submitted student evidence and mock interview reflections within your college. Self-review is blocked at both API and database layers.</p><div style="margin-top:16px">${button('Open evidence queue', 'goto', 'data-target="reviews"', '')}</div></div><div class="symbol">◇</div></div><div class="grid stats">${metric('Active students', students.length, 'Current college only')}${metric('Pending evidence', pendingEv.length, 'Awaiting rubric review')}${metric('Pending mock reviews', pendingMocks.length, 'Practice feedback only')}${metric('AI auto-grading', 'Off', 'Disabled / not implemented')}</div>`;
+  const [students, pendingEv, pendingMocks, notifs] = await Promise.all([api('/students'), api('/reviews/evidence?status=submitted&limit=200'), api('/mocks/pending-reviews'), api('/notifications')]);
+  return `<div class="banner"><div><div class="eyebrow">Independent reviewer workspace</div><h2>Human assessment with transparent rubrics.</h2><p>Review submitted student evidence and mock interview reflections within your college. Self-review is blocked at both API and database layers.</p><div style="margin-top:16px">${button('Open evidence queue', 'goto', 'data-target="reviews"', '')}</div></div><div class="symbol">◇</div></div><div class="grid stats">${metric('Active students', students.length, 'Current college only')}${metric('Pending evidence', pendingEv.length, 'Awaiting rubric review')}${metric('Pending mock reviews', pendingMocks.length, 'Practice feedback only')}${metric('AI auto-grading', 'Off', 'Disabled / not implemented')}</div><div style="margin-top:18px">${renderNotificationsPanel(notifs)}</div>`;
 }
 
 async function studentPlacement() {
@@ -281,11 +297,12 @@ async function studentPlacement() {
 }
 
 async function officerOverview() {
-  const [analytics, students, demand, ops] = await Promise.all([api('/analytics'), api('/students'), api('/market/skill-demand'), api('/officer/operations')]);
+  const [analytics, students, demand, ops, notifs] = await Promise.all([api('/analytics'), api('/students'), api('/market/skill-demand'), api('/officer/operations'), api('/notifications')]);
   const stageRows = Object.entries(ops.stage_counts || {}).filter(([, n]) => n > 0);
   return `<div class="banner"><div><div class="eyebrow">Placement office · oversight by design</div><h2>Evidence-backed readiness and human-controlled placement orchestration.</h2><p>Track drives, stage transitions, schedules, offers, confirmed outcomes, eligibility drift, and unverified academic records using stored facts only.</p></div><div class="symbol">▣</div></div>
   <div class="grid stats">${metric('Active drives', ops.active_drives ?? 0, 'Upcoming or open')}${metric('Awaiting officer action', ops.students_awaiting_action ?? 0, 'Submitted / screening')}${metric('Schedules to coordinate', ops.schedules_requiring_coordination ?? 0, 'Scheduled / rescheduled')}${metric('Confirmed outcomes', ops.confirmed_outcomes?.total ?? 0, `FT ${ops.confirmed_outcomes?.full_time ?? 0} · Int ${ops.confirmed_outcomes?.internship ?? 0}`)}</div>
   <div class="grid stats" style="margin-top:18px">${metric('Offers awaiting response', ops.offers_awaiting_response ?? 0, 'Issued to students')}${metric('Offers pending verify', ops.offers_pending_verification ?? 0, 'Accepted, needs confirmation')}${metric('Eligibility drift alerts', ops.eligibility_drift_count ?? 0, 'Pending apps with drift')}${metric('Unverified academics', ops.unverified_academics_count ?? 0, 'Self-registered students')}</div>
+  <div style="margin-top:18px">${renderNotificationsPanel(notifs)}</div>
   <div class="grid cols-2" style="margin-top:18px">${panel('Applications by pipeline stage', 'Real stored counts across tenant applications', stageRows.length ? `<div class="table-wrap"><table><thead><tr><th>Stage</th><th>Count</th></tr></thead><tbody>${stageRows.map(([st, n]) => `<tr><td>${badge(st)}</td><td class="strong">${n}</td></tr>`).join('')}</tbody></table></div>` : empty('No applications yet'), button('Open placement pipeline', 'goto', 'data-target="applications"'))}${panel('Upcoming drive deadlines', 'Next active campus drives by close/drive date', (ops.upcoming_deadlines || []).length ? ops.upcoming_deadlines.map(d => `<div class="listitem"><div class="row spread"><div><strong>${esc(d.company)} · ${esc(d.title)}</strong><p>Close: ${esc(d.application_close_date || '—')} · Drive: ${esc(d.date_text)}</p></div>${badge(d.state)}</div></div>`).join('') : empty('No upcoming drives'), button('Manage drives', 'goto', 'data-target="drives"'))}</div>
   <div class="grid cols-2" style="margin-top:18px">${panel('Cohort verification coverage', 'The denominator includes all claimed or evidenced skills', analytics.skill_coverage.map(s => spark(s.skill, s.verified, s.claimed_or_evidenced)).join('') || empty('No skill data'))}${panel('Student readiness', 'Per-student verification states', `<div class="table-wrap"><table><thead><tr><th>Student</th><th>Programme</th><th>Verified</th></tr></thead><tbody>${students.map(st => `<tr><td class="strong">${esc(st.name)}</td><td>${esc(st.branch)}</td><td>${st.skills.filter(s => s.state === 'verified').length}/${st.skills.length}</td></tr>`).join('')}</tbody></table></div>${button('Review evidence', 'goto', 'data-target="reviews"')}`)}</div>
   <div style="margin-top:18px">${panel('Skill demand across scheduled college drives', 'This is not a real-time industry labour-market feed', demand.items.map(x => spark(x.skill, x.verified_students, demand.students)).join('') || empty('No scheduled drive requirements'))}</div>
@@ -369,7 +386,7 @@ async function officerApplications() {
     ${canSchedule ? `<form class="form" style="margin-top:10px" data-form="create-schedule" data-id="${a.id}"><div class="sub strong">Schedule assessment / interview</div><div class="form inline"><label>Type<select name="stage_type"><option value="assessment">Assessment</option><option value="technical_interview">Technical interview</option><option value="hr_interview">HR interview</option><option value="group_discussion">Group discussion</option></select></label><label>Date & time (UTC ISO)<input name="scheduled_at" required placeholder="2027-02-15T10:00:00Z"></label></div><label>Room or HTTPS meeting link<input name="location_or_link" required placeholder="Lab 302 or https://..."></label><button class="button ghost" type="submit">Create schedule</button></form>` : ''}
     ${canOffer ? `<form class="form" style="margin-top:10px" data-form="issue-offer" data-id="${a.id}"><div class="sub strong">Issue official offer</div><div class="form inline"><label>Issue date<input name="issue_date" type="date" required value="2027-02-20"></label><label>Response deadline<input name="response_deadline" type="date" required value="2027-02-27"></label></div><label>Compensation / offer terms summary (confidential)<input name="compensation_summary" required minlength="4" maxlength="300" placeholder="e.g. INR 8 LPA FTE — synthetic demo offer"></label><button class="button" type="submit">Issue offer</button></form>` : ''}
     </div>`;
-  }).join('') || empty('No applications match the current filters'))}${panel('Student appeals', 'Reviewing an appeal does not silently change eligibility', appeals.map(a => `<div class="listitem"><div class="row spread"><div><strong>Appeal #${a.id} · ${esc(a.student_name)}</strong><p>${esc(a.company)} · ${esc(a.job_title)}</p></div>${badge(a.state)}</div><p style="margin-top:8px">${esc(a.reason)}</p>${a.state === 'open' ? `<form data-form="appeal-decision" data-id="${a.id}" class="form" style="margin-top:12px"><label>Review status<select name="state"><option value="resolved">Resolved</option><option value="rejected">Rejected</option></select></label><label>Review note<input name="note" minlength="12" required placeholder="Document the appeal outcome"></label><button type="submit" class="button secondary">Record appeal review</button></form>` : `<div class="sub">${esc(a.review_note || 'Reviewed')}</div>`}</div>`).join('') || empty('No appeals'))}</div>
+  }).join('') || empty('No applications match the current filters'), button('Run expiry sweep', 'run-expiry-sweep', '', 'secondary'))}${panel('Student appeals', 'Reviewing an appeal does not silently change eligibility', appeals.map(a => `<div class="listitem"><div class="row spread"><div><strong>Appeal #${a.id} · ${esc(a.student_name)}</strong><p>${esc(a.company)} · ${esc(a.job_title)}</p></div>${badge(a.state)}</div><p style="margin-top:8px">${esc(a.reason)}</p>${a.state === 'open' ? `<form data-form="appeal-decision" data-id="${a.id}" class="form" style="margin-top:12px"><label>Review status<select name="state"><option value="resolved">Resolved</option><option value="rejected">Rejected</option></select></label><label>Review note<input name="note" minlength="12" required placeholder="Document the appeal outcome"></label><button type="submit" class="button secondary">Record appeal review</button></form>` : `<div class="sub">${esc(a.review_note || 'Reviewed')}</div>`}</div>`).join('') || empty('No appeals'))}</div>
   <div class="grid cols-2" style="margin-top:18px">${panel('Interview & Assessment Coordination', 'Local scheduling with rescheduling and cancellation history (no paid services)', schedules.length ? schedules.map(sc => `<div class="listitem"><div class="row spread"><div><strong>#${sc.id} · ${esc(sc.student_name)}</strong><p>${esc(sc.company)} · ${esc(sc.stage_type.replace('_', ' '))} · ${esc(sc.scheduled_at)}</p></div><div class="row" style="gap:6px">${badge(sc.completion_status)}${badge(sc.notification_status)}</div></div><div class="sub">${esc(sc.location_or_link)}${sc.reschedule_count ? ` · Rescheduled ${sc.reschedule_count}x` : ''}</div>${(sc.completion_status === 'scheduled' || sc.completion_status === 'rescheduled') ? `<form class="form" style="margin-top:8px" data-form="update-schedule" data-id="${sc.id}"><div class="form inline"><label>Action<select name="action"><option value="complete">Mark completed</option><option value="reschedule">Reschedule</option><option value="cancel">Cancel</option></select></label><label>New UTC ISO time (for reschedule)<input name="scheduled_at" placeholder="2027-02-18T11:00:00Z"></label></div><label>Reason / note (min 6 chars for reschedule/cancel)<input name="reason" maxlength="500" placeholder="Reason for update"></label><button class="button ghost" type="submit">Update schedule</button></form>` : ''}</div>`).join('') : empty('No schedules created yet'))}${panel('Offers & Confirmed Placement Outcomes', 'Verify accepted offers to confirm placement outcomes; duplicate confirmed outcomes per type are blocked', offers.length ? offers.map(o => `<div class="listitem"><div class="row spread"><div><strong>#${o.id} · ${esc(o.student_name)}</strong><p>${esc(o.company)} · ${esc(o.job_title)} (${esc(o.opportunity_kind.replace('_', ' '))})</p></div><div class="row" style="gap:6px">${badge(o.offer_status)}${badge(o.outcome_status)}</div></div><div class="sub">Deadline: ${esc(o.response_deadline)} · Terms: ${esc(o.compensation_summary)}</div>${o.outcome_status === 'pending_officer_verification' ? `<form class="form" style="margin-top:8px" data-form="verify-offer-outcome" data-id="${o.id}"><label>Verification note (min 6 chars)<input name="note" required minlength="6" placeholder="Confirm official offer acceptance record"></label><button class="button" type="submit">Verify confirmed placement</button></form>` : ''}${(o.offer_status !== 'withdrawn_by_officer' && o.offer_status !== 'superseded') ? `<form class="form" style="margin-top:8px" data-form="correct-offer" data-id="${o.id}"><div class="form inline"><label>Correction status<select name="new_offer_status"><option value="withdrawn_by_officer">Withdraw by officer</option><option value="superseded">Supersede</option></select></label><label>Correction reason (min 12 chars)<input name="reason" required minlength="12" placeholder="Document auditable correction reason"></label></div><button class="button ghost" type="submit">Record correction</button></form>` : ''}</div>`).join('') : empty('No offers issued yet'))}</div>
   <div style="margin-top:18px">${panel('Students Awaiting Academic Verification', 'Confirm official CGPA and backlog count for self-registered students before eligibility checks can pass', unverified.length ? `<div class="grid cols-equal">${unverified.map(st => `<div class="listitem"><strong>${esc(st.name)}</strong><p>${esc(st.email)} · ${esc(st.branch || 'Branch unset')}</p><form class="form" style="margin-top:10px" data-form="verify-academics" data-id="${st.id}"><label>Official branch<input name="branch" required minlength="2" value="${esc(st.branch || '')}"></label><div class="form inline"><label>Verified CGPA<input name="cgpa" type="number" min="0" max="10" step="0.1" required></label><label>Verified backlogs<input name="backlogs" type="number" min="0" max="20" required value="0"></label></div><label>Verification note (min 6 chars)<input name="note" required minlength="6" placeholder="e.g. Verified against Sem 6 marksheet"></label><button class="button secondary" type="submit">Verify academic standing</button></form></div>`).join('')}</div>` : empty('All active students have college-verified academic records'))}</div>`;
 }
@@ -381,7 +398,7 @@ async function collegeUsersView() {
 
 async function officerAudit() {
   const [logs, integrity] = await Promise.all([api('/audit'), api('/audit/verify')]);
-  return `<div class="page-intro"><p>Per-college, append-only (DB-trigger-enforced), SHA-256 hash-chained event records. Not externally anchored against privileged host administrators.</p></div><div class="alert ${integrity.integrity === 'chain_matches' ? 'good' : ''}">Chain check: ${esc(integrity.integrity)} · ${integrity.events_checked} event(s) inspected · ${esc(integrity.limitation)}</div><div style="margin-top:18px"></div>${panel('Governance activity', 'Last 40 scoped audit events', logs.length ? `<div class="table-wrap"><table><thead><tr><th>Event</th><th>Actor</th><th>Timestamp</th><th>Hash prefix</th><th>Details</th></tr></thead><tbody>${logs.map(l => `<tr><td>${esc(l.action)}</td><td>#${l.actor_id}</td><td>${esc(l.created_at)}</td><td><code>${esc(l.digest.slice(0, 15))}…</code></td><td class="small">${esc(l.payload)}</td></tr>`).join('')}</tbody></table></div>` : empty('No audit events'))}`;
+  return `<div class="page-intro"><p>Per-college, append-only (DB-trigger-enforced), SHA-256 hash-chained event records. Signed checkpoints are exportable off-host; external WORM anchoring remains a governance decision (HO-11).</p></div><div class="alert ${integrity.integrity === 'chain_matches' ? 'good' : ''}">Chain check: ${esc(integrity.integrity)} · ${integrity.events_checked} event(s) inspected · ${esc(integrity.limitation)}</div><div style="margin-top:18px"></div>${panel('Governance activity', 'Last 40 scoped audit events', logs.length ? `<div class="table-wrap"><table><thead><tr><th>Event</th><th>Actor</th><th>Timestamp</th><th>Hash prefix</th><th>Details</th></tr></thead><tbody>${logs.map(l => `<tr><td>${esc(l.action)}</td><td>#${l.actor_id}</td><td>${esc(l.created_at)}</td><td><code>${esc(l.digest.slice(0, 15))}…</code></td><td class="small">${esc(l.payload)}</td></tr>`).join('')}</tbody></table></div>` : empty('No audit events'), button('Download signed audit checkpoint (JSON)', 'export-audit-checkpoint', 'data-scope="tenant"', 'secondary'))}`;
 }
 
 async function recruiterOverview() {
@@ -402,8 +419,8 @@ async function recruiterCandidates() {
 }
 
 async function platformOverview() {
-  const data = await api('/admin/overview');
-  return `<div class="banner"><div><div class="eyebrow">Platform governance · zero student PII</div><h2>Multi-tenant health and audit integrity.</h2><p>Platform administrators manage college workspaces and retention hygiene without inspecting student profiles or evidence records.</p></div><div class="symbol">◎</div></div><div class="grid stats">${metric('College tenants', data.tenants.length, 'Total registered')}${metric('Active tenants', data.tenants.filter(t => t.status === 'active').length, 'Operational')}${metric('PII exposed', String(data.pii_exposed), 'Aggregates only')}${metric('AI agents', 'Disabled', 'Not implemented')}</div>${panel('Tenant audit summary', 'Per-tenant hash-chain integrity check', `<div class="table-wrap"><table><thead><tr><th>College</th><th>Status</th><th>Users</th><th>Students</th><th>Drives</th><th>Evidence</th><th>Audit</th></tr></thead><tbody>${data.tenants.map(t => `<tr><td class="strong">${esc(t.name)}<div class="sub">${esc(t.slug)}</div></td><td>${badge(t.status)}</td><td>${t.active_users}</td><td>${t.active_students}</td><td>${t.drives}</td><td>${t.evidence_items}</td><td>${badge(t.audit_integrity)} (${t.audit_events})</td></tr>`).join('')}</tbody></table></div>`, button('Run session retention dry-run', 'retention-dry-run'))}`;
+  const [data, notifs] = await Promise.all([api('/admin/overview'), api('/notifications')]);
+  return `<div class="banner"><div><div class="eyebrow">Platform governance · zero student PII</div><h2>Multi-tenant health and audit integrity.</h2><p>Platform administrators manage college workspaces and retention hygiene without inspecting student profiles or evidence records.</p></div><div class="symbol">◎</div></div><div class="grid stats">${metric('College tenants', data.tenants.length, 'Total registered')}${metric('Active tenants', data.tenants.filter(t => t.status === 'active').length, 'Operational')}${metric('PII exposed', String(data.pii_exposed), 'Aggregates only')}${metric('AI agents', 'Disabled', 'Not implemented')}</div><div style="margin-top:18px">${renderNotificationsPanel(notifs)}</div><div style="margin-top:18px">${panel('Tenant audit summary', 'Per-tenant hash-chain integrity check', `<div class="table-wrap"><table><thead><tr><th>College</th><th>Status</th><th>Users</th><th>Students</th><th>Drives</th><th>Evidence</th><th>Audit</th></tr></thead><tbody>${data.tenants.map(t => `<tr><td class="strong">${esc(t.name)}<div class="sub">${esc(t.slug)}</div></td><td>${badge(t.status)}</td><td>${t.active_users}</td><td>${t.active_students}</td><td>${t.drives}</td><td>${t.evidence_items}</td><td>${badge(t.audit_integrity)} (${t.audit_events})</td></tr>`).join('')}</tbody></table></div>`, button('Run session & orphan retention dry-run', 'retention-dry-run'))}</div>`;
 }
 
 async function platformTenants() {
@@ -412,17 +429,26 @@ async function platformTenants() {
 }
 
 async function platformAuditView() {
-  const [logs, integrity] = await Promise.all([api('/admin/audit'), api('/admin/audit/verify')]);
-  return `<div class="page-intro"><p>Dedicated platform governance audit log, strictly isolated from college tenant audit tables. Append-only via database triggers; not externally anchored.</p></div><div class="alert ${integrity.integrity === 'chain_matches' ? 'good' : ''}">Platform chain check: ${esc(integrity.integrity)} · ${integrity.events_checked} event(s) inspected · ${esc(integrity.limitation)}</div><div style="margin-top:18px"></div>${panel('Platform governance events', 'Last 40 platform events', logs.length ? `<div class="table-wrap"><table><thead><tr><th>Event</th><th>Actor</th><th>Timestamp</th><th>Hash prefix</th><th>Details</th></tr></thead><tbody>${logs.map(l => `<tr><td>${esc(l.action)}</td><td>#${l.actor_id}</td><td>${esc(l.created_at)}</td><td><code>${esc(l.digest.slice(0, 15))}…</code></td><td class="small">${esc(l.payload)}</td></tr>`).join('')}</tbody></table></div>` : empty('No platform events yet'))}`;
+  const [logs, integrity, secFail] = await Promise.all([api('/admin/audit'), api('/admin/audit/verify'), api('/admin/security-failures?limit=30')]);
+  const failures = secFail.items || [];
+  return `<div class="page-intro"><p>Dedicated platform governance audit log and isolated security-failure telemetry, strictly separated from college tenant audit tables. Append-only via database triggers.</p></div><div class="alert ${integrity.integrity === 'chain_matches' ? 'good' : ''}">Platform chain check: ${esc(integrity.integrity)} · ${integrity.events_checked} event(s) inspected · ${esc(integrity.limitation)}</div><div style="margin-top:18px"></div>${panel('Platform governance events', 'Last 40 platform events', logs.length ? `<div class="table-wrap"><table><thead><tr><th>Event</th><th>Actor</th><th>Timestamp</th><th>Hash prefix</th><th>Details</th></tr></thead><tbody>${logs.map(l => `<tr><td>${esc(l.action)}</td><td>#${l.actor_id}</td><td>${esc(l.created_at)}</td><td><code>${esc(l.digest.slice(0, 15))}…</code></td><td class="small">${esc(l.payload)}</td></tr>`).join('')}</tbody></table></div>` : empty('No platform events yet'), button('Download signed checkpoint (JSON)', 'export-audit-checkpoint', 'data-scope="platform"', 'secondary'))}<div style="margin-top:18px">${panel('Security failure telemetry (non-PII)', 'Recent rejected logins, CSRF, SSRF, upload, and role checks', failures.length ? `<div class="table-wrap"><table><thead><tr><th>When (UTC)</th><th>Code / HTTP</th><th>Operation</th><th>Detail</th></tr></thead><tbody>${failures.map(f => `<tr><td class="small">${esc(f.created_at)}</td><td>${badge(f.failure_code)} <span class="sub">${esc(f.http_status)}</span></td><td>${esc(f.operation)}</td><td class="small">${esc(f.detail)}</td></tr>`).join('')}</tbody></table></div>` : empty('No security failure events recorded'))}</div>`;
+}
+
+async function accountSecurityView() {
+  const [sessData, notice] = await Promise.all([api('/auth/sessions'), api('/privacy/notice')]);
+  const sessions = sessData.sessions || [];
+  return `<div class="page-intro"><p>Manage your password, active sessions across devices, and review SkillGraph data handling & governance boundaries (${esc(notice.notice_version)}).</p></div>
+  <div class="grid cols-equal">${panel('Rotate account password', 'Changing your password immediately revokes all other active sessions', `<form class="form" data-form="change-password"><label>Current password<input name="current_password" type="password" autocomplete="current-password" required></label><label>New password (10+ chars, upper, lower, digit, symbol)<input name="new_password" type="password" autocomplete="new-password" minlength="10" required></label><button class="button secondary" type="submit">Update password</button></form><div class="divider"></div>${button('Sign out all devices', 'logout-all', '', 'ghost')}`)}${panel('Privacy & programme locks notice', `Version ${esc(notice.notice_version)} · Legal sign-off: ${esc(notice.legal_signoff_status)}`, `<p>${esc(notice.summary)}</p><div class="row" style="margin-top:12px"><span class="chip orange">AI agents: ${notice.agents_implemented ? 'On' : 'Disabled'}</span><span class="chip orange">A7: ${esc(notice.a7_status)}</span><span class="chip">${esc(notice.minor_dpdp_status)}</span></div>`)}</div>
+  <div style="margin-top:18px">${panel('Active & recent sessions', 'Opaque session references only (never exposes token secrets or CSRF)', sessions.length ? `<div class="table-wrap"><table><thead><tr><th>Session ref</th><th>Status</th><th>Issued / Expires (UTC)</th><th>Client IP / Agent</th><th>Action</th></tr></thead><tbody>${sessions.map(s => `<tr><td><code>${esc(s.session_ref)}</code>${s.is_current ? ` ${badge('current')}` : ''}</td><td>${s.active ? badge('active') : badge('revoked')}</td><td class="small">${esc(s.created_at)}<div class="sub">Expires: ${esc(s.expires_at)}</div></td><td class="small">${esc(s.ip_addr || '—')}<div class="sub">${esc(s.user_agent || '—')}</div></td><td>${s.active && !s.is_current ? button('Revoke session', 'revoke-session', `data-ref="${esc(s.session_ref)}"`, 'ghost') : s.is_current ? '<span class="sub">Current session</span>' : '—'}</td></tr>`).join('')}</tbody></table></div>` : empty('No session records'))}</div>`;
 }
 
 const screens = {
-  student: { overview: studentOverview, profile: studentProfile, gaps: studentGaps, jobs: studentJobs, placement: studentPlacement, mock: studentMock, privacy: studentPrivacy },
-  reviewer: { overview: reviewerOverview, reviews: officerReviews, 'mock-reviews': mockReviewsView },
-  officer: { overview: officerOverview, reviews: officerReviews, 'mock-reviews': mockReviewsView, drives: officerDrives, applications: officerApplications, audit: officerAudit },
-  college_admin: { overview: officerOverview, reviews: officerReviews, 'mock-reviews': mockReviewsView, drives: officerDrives, applications: officerApplications, users: collegeUsersView, audit: officerAudit },
-  recruiter: { overview: recruiterOverview, candidates: recruiterCandidates },
-  platform_admin: { overview: platformOverview, tenants: platformTenants, 'platform-audit': platformAuditView },
+  student: { overview: studentOverview, profile: studentProfile, gaps: studentGaps, jobs: studentJobs, placement: studentPlacement, mock: studentMock, privacy: studentPrivacy, security: accountSecurityView },
+  reviewer: { overview: reviewerOverview, reviews: officerReviews, 'mock-reviews': mockReviewsView, security: accountSecurityView },
+  officer: { overview: officerOverview, reviews: officerReviews, 'mock-reviews': mockReviewsView, drives: officerDrives, applications: officerApplications, audit: officerAudit, security: accountSecurityView },
+  college_admin: { overview: officerOverview, reviews: officerReviews, 'mock-reviews': mockReviewsView, drives: officerDrives, applications: officerApplications, users: collegeUsersView, audit: officerAudit, security: accountSecurityView },
+  recruiter: { overview: recruiterOverview, candidates: recruiterCandidates, security: accountSecurityView },
+  platform_admin: { overview: platformOverview, tenants: platformTenants, 'platform-audit': platformAuditView, security: accountSecurityView },
 };
 
 async function render() {
@@ -705,6 +731,14 @@ async function submitForm(form) {
       notify('College tenant created');
       return render();
     }
+    if (t === 'set-mock-role') {
+      mockRole = d.mock_role || 'backend';
+      quizPage = 0;
+      quizAnswers = {};
+      quizQuestions = [];
+      notify(`Loaded ${mockRole} practice track`);
+      return render();
+    }
     if (t === 'mock') {
       const result = await api('/mock/submit', { method: 'POST', body: { role: d.role, answers: quizAnswers, interview_reflection: d.interview_reflection } });
       notify('Practice report saved');
@@ -781,17 +815,77 @@ root.addEventListener('click', async e => {
     }
     if (act === 'retention-dry-run') {
       const r = await api('/admin/retention/run', { method: 'POST', body: { dry_run: true } });
-      notify(`Retention dry-run: ${r.eligible_expired_sessions} expired/revoked session(s) eligible for cleanup`);
+      notify(`Retention dry-run: ${r.eligible_expired_sessions} session(s), ${r.orphaned_upload_files} orphaned upload(s)`);
+      return;
+    }
+    if (act === 'revoke-session') {
+      await api(`/auth/sessions/${b.dataset.ref}`, { method: 'DELETE' });
+      notify('Session revoked');
+      return render();
+    }
+    if (act === 'run-expiry-sweep') {
+      const res = await api('/officer/expiry-sweep', { method: 'POST' });
+      notify(`Expiry sweep complete: ${res.students_swept} student(s) updated, ${res.decisions_recorded} decision(s) recorded`);
+      return render();
+    }
+    if (act === 'export-audit-checkpoint') {
+      const ep = b.dataset.scope === 'platform' ? '/admin/audit/checkpoint' : '/audit/checkpoint';
+      const cp = await api(ep);
+      const blob = new Blob([JSON.stringify(cp, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = `skillgraph-audit-checkpoint-${cp.scope}.json`; a.click();
+      URL.revokeObjectURL(url);
+      notify(`Signed audit checkpoint downloaded (Merkle root ${cp.merkle_root_sha256.slice(0, 12)}…)`);
       return;
     }
     if (act === 'goto') { view = b.dataset.target; return render(); }
     if (act === 'resume-print') {
       const p = await api('/me/profile');
       const items = p.skills.filter(x => x.state === 'verified');
-      const sheet = `<!doctype html><html><head><meta charset="utf-8"><title>${esc(me.name)} · SkillGraph Resume</title><style>body{font-family:Arial,sans-serif;color:#1c2c40;max-width:820px;margin:36px auto;padding:20px;line-height:1.6}h1{font-size:30px;margin-bottom:4px}h2{font-size:17px;border-bottom:1px solid #dae1eb;margin-top:25px;padding-bottom:6px}p{color:#41536b}.note{padding:12px;background:#f0f5f7}li{margin-bottom:10px}</style></head><body><h1>${esc(me.name)}</h1><p>${esc(me.branch)} · ${esc(me.tenant_name)}</p><h2>Verified competencies</h2>${items.length ? `<ul>${items.map(x => `<li><b>${esc(x.name)}</b> — reviewer-attested skill, supported by evidence #${x.evidence_ids.map(Number).join(', #')}</li>`).join('')}</ul>` : '<p>No independently assessed skills recorded yet.</p>'}<h2>Declared or submitted competencies</h2><ul>${p.skills.filter(x => x.state !== 'verified').map(x => `<li>${esc(x.name)} — ${esc(x.state)}</li>`).join('')}</ul><p class="note">Generated SkillGraph profile. Assessment does not prove historical authorship.</p></body></html>`;
+      const otherItems = p.skills.filter(x => x.state !== 'verified');
       const w = window.open('', '_blank', 'noopener');
       if (!w) throw Error('Please allow pop-ups to open the printable resume');
-      w.document.write(sheet); w.document.close(); w.focus();
+      const doc = w.document;
+      doc.open();
+      doc.write('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>SkillGraph Resume</title></head><body></body></html>');
+      doc.close();
+      const styleEl = doc.createElement('style');
+      styleEl.textContent = 'body{font-family:Arial,sans-serif;color:#1c2c40;max-width:820px;margin:36px auto;padding:20px;line-height:1.6}h1{font-size:30px;margin-bottom:4px}h2{font-size:17px;border-bottom:1px solid #dae1eb;margin-top:25px;padding-bottom:6px}p{color:#41536b}.note{padding:12px;background:#f0f5f7}li{margin-bottom:10px}';
+      doc.head.appendChild(styleEl);
+      doc.title = `${me.name} · SkillGraph Resume`;
+      const addEl = (tag, txt, cls) => {
+        const el = doc.createElement(tag);
+        if (cls) el.className = cls;
+        if (txt !== undefined) el.textContent = txt;
+        doc.body.appendChild(el);
+        return el;
+      };
+      addEl('h1', me.name);
+      addEl('p', `${me.branch} · ${me.tenant_name}`);
+      addEl('h2', 'Verified competencies');
+      if (items.length) {
+        const ul = addEl('ul');
+        for (const x of items) {
+          const li = doc.createElement('li');
+          const bld = doc.createElement('b');
+          bld.textContent = x.name;
+          li.appendChild(bld);
+          li.appendChild(doc.createTextNode(` — reviewer-attested skill (${x.domain || 'General'}), supported by evidence #${x.evidence_ids.map(Number).join(', #')}`));
+          ul.appendChild(li);
+        }
+      } else {
+        addEl('p', 'No independently assessed skills recorded yet.');
+      }
+      addEl('h2', 'Declared or submitted competencies');
+      const ul2 = addEl('ul');
+      for (const x of otherItems) {
+        const li = doc.createElement('li');
+        li.textContent = `${x.name} (${x.domain || 'General'}) — ${x.state}`;
+        ul2.appendChild(li);
+      }
+      addEl('p', 'Generated SkillGraph profile. Assessment does not prove historical authorship.', 'note');
+      w.focus();
       return;
     }
     if (act === 'quiz-prev') { quizPage = Math.max(0, quizPage - 1); return render(); }

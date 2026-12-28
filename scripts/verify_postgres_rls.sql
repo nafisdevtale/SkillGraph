@@ -70,6 +70,15 @@ VALUES
     (9701, 9101, 9202, 9501, 'manual_recheck', 9201, 1,
      NULL, 'ineligible', FALSE, '["required_skills"]'::jsonb, '[]'::jsonb, 'Synthetic RLS seed');
 
+INSERT INTO security_failure_audit (id, tenant_id, actor_id, operation, failure_code, http_status, detail)
+VALUES
+    (9801, 9101, 9202, 'rls.synthetic_probe', 'SYNTHETIC_FAILURE_SEED', 403, 'Synthetic RLS seed');
+
+INSERT INTO idempotency_records (id, tenant_id, user_id, endpoint_key, idempotency_key, request_hash, status_code, response_json)
+VALUES
+    (9851, 9101, 9202, 'POST:/api/evidence', 'rls-seed-key-1', 'abc', 200, '{"ok":true}'::jsonb),
+    (9852, 9102, 9203, 'POST:/api/evidence', 'rls-seed-key-2', 'def', 200, '{"ok":true}'::jsonb);
+
 -- 2. Switch to non-superuser NOBYPASSRLS application role
 SET LOCAL ROLE skillgraph_app;
 
@@ -185,6 +194,26 @@ BEGIN
     RAISE EXCEPTION 'IMMUTABILITY_FAIL: DELETE on eligibility_decisions succeeded unexpectedly';
 EXCEPTION WHEN OTHERS THEN
     NULL; -- expected
+END
+$$;
+
+DO $$
+BEGIN
+    DELETE FROM skillgraph.security_failure_audit WHERE id = 9801;
+    RAISE EXCEPTION 'IMMUTABILITY_FAIL: DELETE on security_failure_audit succeeded unexpectedly';
+EXCEPTION WHEN OTHERS THEN
+    NULL; -- expected
+END
+$$;
+
+DO $$
+DECLARE
+    cnt_idemp INTEGER;
+BEGIN
+    SELECT count(*) INTO cnt_idemp FROM skillgraph.idempotency_records;
+    IF cnt_idemp <> 1 THEN
+        RAISE EXCEPTION 'TENANT_9101_IDEMPOTENCY_ISOLATION_FAIL: expected 1 row, got %', cnt_idemp;
+    END IF;
 END
 $$;
 

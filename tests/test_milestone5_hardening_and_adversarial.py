@@ -35,7 +35,7 @@ from fastapi.testclient import TestClient
 
 from app import store
 from app.main import app
-from app.migrations import _migration_001_legacy_baseline, apply_migrations
+from app.migrations import MIGRATIONS, _migration_001_legacy_baseline, apply_migrations
 from app.security import _redact, rate_limiter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -89,7 +89,8 @@ def test_fresh_install_legacy_v1_upgrade_and_idempotency():
         c1 = sqlite3.connect(str(fresh))
         c1.execute("PRAGMA foreign_keys=ON")
         ran = apply_migrations(c1)
-        assert len(ran) == 7
+        assert len(ran) == len(MIGRATIONS)
+        assert "008_security_audit_and_ops_hardening" in ran
         assert apply_migrations(c1) == []
         assert [r[0] for r in c1.execute("PRAGMA integrity_check")] == ["ok"]
         assert c1.execute("PRAGMA foreign_key_check").fetchall() == []
