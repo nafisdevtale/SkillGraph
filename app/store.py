@@ -1,29 +1,339 @@
-"""SQLite persistence layer with versioned migrations, WAL mode, and hash-chained audits."""
+"""Dual-backend persistence layer (SQLite & PostgreSQL 16) with pool isolation and hash-chained audits."""
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
+import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
-from .config import load_settings
-from .migrations import apply_migrations
+from .config import REPO_ROOT, Settings, load_settings
+from .migrations import MIGRATIONS, _checksum, apply_migrations, get_applied_migrations
 from .security import log_structured, pw_check, pw_hash, pw_needs_rehash  # noqa: F401 (re-exported)
 
-DB = Path(os.environ.get("SKILLGRAPH_DB", str(Path(__file__).resolve().parents[1] / "skillgraph.db")))
-UPLOAD_DIR = Path(os.environ.get("SKILLGRAPH_UPLOAD_DIR", str(Path(__file__).resolve().parents[1] / "uploads")))
+DB = Path(os.environ.get("SKILLGRAPH_DB", str(REPO_ROOT / "skillgraph.db")))
+UPLOAD_DIR = Path(os.environ.get("SKILLGRAPH_UPLOAD_DIR", str(REPO_ROOT / "uploads")))
+PG_SCHEMA_PATH = REPO_ROOT / "db" / "postgres" / "001_schema_rls.sql"
+
+_CURRENT_TENANT_ID: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "skillgraph_current_tenant_id",
+    default=None,
+)
+_CURRENT_TENANT_BOX: contextvars.ContextVar[list[int | None] | None] = contextvars.ContextVar(
+    "skillgraph_current_tenant_box",
+    default=None,
+)
+
+_PG_POOL_LOCK = threading.Lock()
+_PG_POOLS: dict[tuple[str, int, int, int, int], Any] = {}
+
+_PG_TABLES_WITH_ID = frozenset({
+    "tenants",
+    "users",
+    "claims",
+    "evidence",
+    "evidence_attachments",
+    "jobs",
+    "applications",
+    "application_stage_transitions",
+    "placement_schedules",
+    "schedule_history",
+    "placement_offers",
+    "offer_outcomes_audit",
+    "appeals",
+    "learning_progress",
+    "learning_actions",
+    "eligibility_decisions",
+    "consent_history",
+    "mocks",
+    "mock_reviews",
+    "audit_events",
+    "platform_audit_events",
+    "security_failure_audit",
+    "idempotency_records",
+    "reviewer_coi_declarations",
+})
+_INSERT_INTO_RE = re.compile(r"^\s*INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([a-zA-Z0-9_.]+)", re.IGNORECASE)
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def bind_request_tenant_box(initial_tenant_id: int | None = None) -> contextvars.Token[list[int | None] | None]:
+    return _CURRENT_TENANT_BOX.set([int(initial_tenant_id) if initial_tenant_id is not None else None])
+
+
+def unbind_request_tenant_box(token: contextvars.Token[list[int | None] | None]) -> None:
+    _CURRENT_TENANT_BOX.reset(token)
+
+
+def set_request_tenant_id(tenant_id: int | None) -> contextvars.Token[int | None]:
+    val = int(tenant_id) if tenant_id is not None else None
+    box = _CURRENT_TENANT_BOX.get()
+    if box is not None:
+        box[0] = val
+    return _CURRENT_TENANT_ID.set(val)
+
+
+def reset_request_tenant_id(token: contextvars.Token[int | None]) -> None:
+    _CURRENT_TENANT_ID.reset(token)
+
+
+def get_request_tenant_id() -> int | None:
+    box = _CURRENT_TENANT_BOX.get()
+    if box is not None:
+        return box[0]
+    return _CURRENT_TENANT_ID.get()
+
+
+def is_postgres(cfg: Settings | None = None) -> bool:
+    s = cfg or load_settings()
+    return s.db_backend == "postgres"
+
+
+def db_backend_name() -> str:
+    return load_settings().db_backend
+
+
+def _normalize_pg_val(val: Any) -> Any:
+    if isinstance(val, datetime):
+        if val.tzinfo is None:
+            val = val.replace(tzinfo=timezone.utc)
+        return val.astimezone(timezone.utc).isoformat(timespec="seconds")
+    if isinstance(val, date):
+        return val.isoformat()
+    if isinstance(val, Decimal):
+        return float(val)
+    if isinstance(val, (dict, list)):
+        return json.dumps(val)
+    return val
+
+
+class _PgRow(dict):
+    """Row mapping compatible with both sqlite3.Row dict keys and tuple indices."""
+
+    def __init__(self, columns: list[str], values: tuple[Any, ...]):
+        norm_vals = tuple(_normalize_pg_val(v) for v in values)
+        super().__init__(zip(columns, norm_vals))
+        self._values = norm_vals
+
+    def __getitem__(self, key: str | int) -> Any:
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def _translate_qmarks_outside_literals(sql: str) -> str:
+    out: list[str] = []
+    in_single = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _translate_sql_to_postgres(sql: str, *, allow_returning_id: bool = True) -> tuple[str, bool]:
+    translated = _translate_qmarks_outside_literals(sql.strip())
+    had_or_ignore = False
+    m = _INSERT_INTO_RE.match(translated)
+    returning_id = False
+    if m:
+        if m.group(1):
+            had_or_ignore = True
+            translated = _INSERT_INTO_RE.sub(f"INSERT INTO {m.group(2)}", translated, count=1)
+        tbl = m.group(2).split(".")[-1].lower()
+        has_semicolon = translated.endswith(";")
+        core = translated[:-1].rstrip() if has_semicolon else translated
+        if had_or_ignore and "ON CONFLICT" not in core.upper():
+            core = f"{core} ON CONFLICT DO NOTHING"
+        if allow_returning_id and tbl in _PG_TABLES_WITH_ID and "RETURNING" not in core.upper():
+            core = f"{core} RETURNING id"
+            returning_id = True
+        translated = core + (";" if has_semicolon else "")
+    return translated, returning_id
+
+
+class _PgCursorWrapper:
+    def __init__(self, raw_cur: Any, lastrowid: int | None = None):
+        self._cur = raw_cur
+        self.lastrowid = lastrowid
+        self.rowcount = raw_cur.rowcount
+        self._cols = [d.name for d in raw_cur.description] if raw_cur.description else []
+        self._prefetched: list[_PgRow] | None = None
+
+    def fetchone(self) -> _PgRow | None:
+        if not self._cols:
+            return None
+        row = self._cur.fetchone()
+        return _PgRow(self._cols, row) if row is not None else None
+
+    def fetchall(self) -> list[_PgRow]:
+        if not self._cols:
+            return []
+        return [_PgRow(self._cols, row) for row in self._cur.fetchall()]
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _PgConnectionWrapper:
+    """Adapter presenting a sqlite3.Connection-compatible interface over a psycopg connection."""
+
+    def __init__(self, raw_conn: Any):
+        self._conn = raw_conn
+
+    def execute(self, sql: str, params: Any = ()) -> _PgCursorWrapper:
+        pg_sql, auto_ret = _translate_sql_to_postgres(sql, allow_returning_id=True)
+        cur = self._conn.cursor()
+        bind = tuple(params) if params is not None else ()
+        cur.execute(pg_sql, bind)
+        lastrowid = None
+        if auto_ret:
+            row = cur.fetchone()
+            if row is not None:
+                lastrowid = int(row[0])
+        return _PgCursorWrapper(cur, lastrowid=lastrowid)
+
+    def executemany(self, sql: str, seq_of_params: Any) -> _PgCursorWrapper:
+        pg_sql, _ = _translate_sql_to_postgres(sql, allow_returning_id=False)
+        cur = self._conn.cursor()
+        cur.executemany(pg_sql, seq_of_params)
+        return _PgCursorWrapper(cur)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _configure_pg_conn(raw_conn: Any, statement_timeout_ms: int) -> None:
+    raw_conn.autocommit = False
+    with raw_conn.cursor() as cur:
+        cur.execute("SET search_path TO skillgraph, public")
+        cur.execute(f"SET statement_timeout = {int(statement_timeout_ms)}")
+    raw_conn.commit()
+
+
+def _reset_pg_conn(raw_conn: Any) -> None:
+    from psycopg.pq import TransactionStatus
+
+    if raw_conn.info.transaction_status != TransactionStatus.IDLE:
+        raw_conn.rollback()
+    prev_ac = raw_conn.autocommit
+    try:
+        raw_conn.autocommit = True
+        with raw_conn.cursor() as cur:
+            # Clears session GUCs (`app.current_tenant_id`), temporary tables, and `SET ROLE`
+            cur.execute("DISCARD ALL")
+    finally:
+        raw_conn.autocommit = prev_ac
+
+
+def _get_pg_pool(cfg: Settings):
+    if not cfg.database_url:
+        raise RuntimeError("SKILLGRAPH_DATABASE_URL must be configured for PostgreSQL backend")
+    key = (
+        cfg.database_url,
+        cfg.pg_pool_min,
+        cfg.pg_pool_max,
+        cfg.pg_connect_timeout,
+        cfg.pg_statement_timeout_ms,
+    )
+    with _PG_POOL_LOCK:
+        pool = _PG_POOLS.get(key)
+        if pool is None:
+            from psycopg_pool import ConnectionPool
+
+            timeout_ms = cfg.pg_statement_timeout_ms
+            conninfo = cfg.database_url
+            pool = ConnectionPool(
+                conninfo=conninfo,
+                min_size=cfg.pg_pool_min,
+                max_size=cfg.pg_pool_max,
+                timeout=float(cfg.pg_connect_timeout),
+                kwargs={"connect_timeout": cfg.pg_connect_timeout},
+                configure=lambda c: _configure_pg_conn(c, timeout_ms),
+                reset=_reset_pg_conn,
+                open=True,
+            )
+            _PG_POOLS[key] = pool
+        return pool
+
+
+def close_db_pools() -> None:
+    with _PG_POOL_LOCK:
+        for pool in list(_PG_POOLS.values()):
+            try:
+                pool.close()
+            except Exception:
+                pass
+        _PG_POOLS.clear()
+
+
+def pg_pool_stats() -> dict[str, Any]:
+    cfg = load_settings()
+    if cfg.db_backend != "postgres":
+        return {"backend": "sqlite", "pool_active": False}
+    try:
+        pool = _get_pg_pool(cfg)
+        return {"backend": "postgres", "pool_active": True, **pool.get_stats()}
+    except Exception as exc:
+        return {"backend": "postgres", "pool_active": False, "error": type(exc).__name__}
+
+
 @contextmanager
-def connection(*, immediate: bool = False):
+def connection(*, immediate: bool = False, tenant_id: int | None = None, as_owner: bool = False):
+    cfg = load_settings()
+    if cfg.db_backend == "postgres":
+        effective_tid = tenant_id if tenant_id is not None else get_request_tenant_id()
+        pool = _get_pg_pool(cfg)
+        with pool.connection() as raw_conn:
+            try:
+                with raw_conn.cursor() as cur:
+                    cur.execute("SET LOCAL search_path TO skillgraph, public")
+                    cur.execute(f"SET LOCAL statement_timeout = {int(cfg.pg_statement_timeout_ms)}")
+                    if not as_owner and cfg.pg_app_role:
+                        cur.execute("SELECT current_user, rolbypassrls, rolsuper FROM pg_roles WHERE rolname = current_user")
+                        role_info = cur.fetchone()
+                        if role_info and role_info[0] != cfg.pg_app_role and (role_info[1] or role_info[2]):
+                            # Downgrade privileged bootstrap credentials cleanly to NOBYPASSRLS runtime role
+                            cur.execute(f"SET LOCAL ROLE {cfg.pg_app_role}")
+                    tid_str = str(int(effective_tid)) if effective_tid is not None else ""
+                    cur.execute("SELECT set_config('app.current_tenant_id', %s, true)", (tid_str,))
+                wrapper = _PgConnectionWrapper(raw_conn)
+                yield wrapper
+                raw_conn.commit()
+            except Exception:
+                raw_conn.rollback()
+                raise
+        return
+
     DB.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(str(DB), timeout=15)
     c.row_factory = sqlite3.Row
@@ -45,6 +355,53 @@ def connection(*, immediate: bool = False):
 
 def as_dict(row):
     return dict(row) if row else None
+
+
+def check_db_readiness() -> dict[str, Any]:
+    cfg = load_settings()
+    expected_max = max(v for v, _, _ in MIGRATIONS)
+    if cfg.db_backend == "postgres":
+        with connection(tenant_id=None) as c:
+            c.execute("SELECT 1").fetchone()
+            row = c.execute(
+                "SELECT c.relrowsecurity, c.relforcerowsecurity, r.rolbypassrls, r.rolsuper, current_user "
+                "FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "JOIN pg_roles r ON r.rolname = current_user "
+                "WHERE n.nspname='skillgraph' AND c.relname='users'"
+            ).fetchone()
+            rls_active = bool(
+                row
+                and row["relrowsecurity"]
+                and row["relforcerowsecurity"]
+                and not row["rolbypassrls"]
+                and not row["rolsuper"]
+            )
+            mig_row = c.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
+            ).fetchone()
+            current_max = int(mig_row["v"]) if mig_row else 0
+        return {
+            "backend": "postgres",
+            "database": "ok",
+            "rls_active": rls_active,
+            "runtime_role": str(row["current_user"]) if row else "unknown",
+            "schema_version": current_max,
+            "migrations_current": current_max >= expected_max,
+            "pool": pg_pool_stats(),
+        }
+
+    with connection() as c:
+        c.execute("SELECT 1").fetchone()
+        applied = get_applied_migrations(c)
+        current_max = max((int(m["version"]) for m in applied), default=0)
+    return {
+        "backend": "sqlite",
+        "database": "ok",
+        "rls_active": None,
+        "schema_version": current_max,
+        "migrations_current": current_max >= expected_max,
+    }
 
 
 def log_event(c, tenant_id: int, actor_id: int, action: str, data: dict):
@@ -145,7 +502,17 @@ def log_security_failure(
     """Best-effort isolated failure-audit sink surviving rolled-back business transactions."""
     stamp = utc_now()
     safe_detail = (detail or "")[:300]
+    cfg = load_settings()
     try:
+        if cfg.db_backend == "postgres":
+            with connection(tenant_id=tenant_id) as c:
+                c.execute(
+                    "INSERT INTO security_failure_audit(tenant_id, actor_id, operation, failure_code, http_status, detail, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (tenant_id, actor_id, operation[:120], failure_code[:80], int(http_status), safe_detail, stamp),
+                )
+            return
+
         DB.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(DB), timeout=5)
         try:
@@ -158,7 +525,7 @@ def log_security_failure(
             conn.commit()
         finally:
             conn.close()
-    except (sqlite3.Error, OSError) as exc:
+    except Exception as exc:
         log_structured(
             "warning",
             "security.failure_audit_fallback",
@@ -230,18 +597,18 @@ def verify_audit_checkpoint(checkpoint: dict, secret_key: str, events: list[dict
         "merkle_valid": merkle_ok,
         "events_checked": checkpoint.get("events_checked"),
         "scope": checkpoint.get("scope"),
+        "external_anchoring_status": checkpoint.get("external_anchoring_status"),
     }
 
 
-def init_db() -> None:
-    cfg = load_settings()
-    with connection() as c:
-        apply_migrations(c)
-        if not cfg.seed_demo:
-            return
+def _seed_demo_data(cfg: Settings) -> None:
+    if not cfg.seed_demo:
+        return
+    with connection(as_owner=True) as c:
         if c.execute("SELECT COUNT(*) AS n FROM tenants").fetchone()["n"]:
             return
-        now = utc_now()
+    now = utc_now()
+    with connection(as_owner=True) as c:
         c.executemany(
             "INSERT INTO tenants(id, name, slug, status, created_at) VALUES (?, ?, ?, ?, ?)",
             [
@@ -249,20 +616,22 @@ def init_db() -> None:
                 (2, "Harbor Institute of Technology", "harbor", "active", now),
             ],
         )
-        pass_hash = pw_hash("DemoPass123!")
-        users = [
-            (1, 1, "Rahul Sharma", "rahul@northstar.demo", pass_hash, "student", "Computer Engineering", 8.2, 0, 1, now, 0, 0, 1, now, now),
-            (2, 1, "Priya Kulkarni", "priya@northstar.demo", pass_hash, "student", "Electronics Engineering", 7.6, 1, 1, now, 0, 0, 1, now, now),
-            (3, 1, "Dr. Meera Rao", "officer@northstar.demo", pass_hash, "officer", "Placement Office", 0, 0, 0, None, 0, 0, 1, now, now),
-            (4, 1, "Samir Iyer", "recruiter@northstar.demo", pass_hash, "recruiter", "Recruitment", 0, 0, 0, None, 0, 0, 1, now, now),
-            (5, 2, "Aarav Desai", "aarav@harbor.demo", pass_hash, "student", "Computer Engineering", 9.1, 0, 1, now, 0, 0, 1, now, now),
-            (6, 2, "Dr. Leena Nair", "officer@harbor.demo", pass_hash, "officer", "Placement Office", 0, 0, 0, None, 0, 0, 1, now, now),
-            (7, 1, "Prof. Arjun Menon", "reviewer@northstar.demo", pass_hash, "reviewer", "Faculty Review Board", 0, 0, 0, None, 0, 0, 1, now, now),
-            (8, 1, "Ananya Joshi", "admin@northstar.demo", pass_hash, "college_admin", "Administration", 0, 0, 0, None, 0, 0, 1, now, now),
-            (9, 1, "Platform Governance", "platform@skillgraph.demo", pass_hash, "platform_admin", "Platform Ops", 0, 0, 0, None, 0, 0, 1, now, now),
-            (10, 2, "Prof. Vikram Sen", "reviewer@harbor.demo", pass_hash, "reviewer", "Faculty Review Board", 0, 0, 0, None, 0, 0, 1, now, now),
-        ]
-        c.executemany(
+
+    pass_hash = pw_hash("DemoPass123!")
+    users = [
+        (1, 1, "Rahul Sharma", "rahul@northstar.demo", pass_hash, "student", "Computer Engineering", 8.2, 0, True, now, False, False, True, now, now),
+        (2, 1, "Priya Kulkarni", "priya@northstar.demo", pass_hash, "student", "Electronics Engineering", 7.6, 1, True, now, False, False, True, now, now),
+        (3, 1, "Dr. Meera Rao", "officer@northstar.demo", pass_hash, "officer", "Placement Office", 0, 0, False, None, False, False, True, now, now),
+        (4, 1, "Samir Iyer", "recruiter@northstar.demo", pass_hash, "recruiter", "Recruitment", 0, 0, False, None, False, False, True, now, now),
+        (5, 2, "Aarav Desai", "aarav@harbor.demo", pass_hash, "student", "Computer Engineering", 9.1, 0, True, now, False, False, True, now, now),
+        (6, 2, "Dr. Leena Nair", "officer@harbor.demo", pass_hash, "officer", "Placement Office", 0, 0, False, None, False, False, True, now, now),
+        (7, 1, "Prof. Arjun Menon", "reviewer@northstar.demo", pass_hash, "reviewer", "Faculty Review Board", 0, 0, False, None, False, False, True, now, now),
+        (8, 1, "Ananya Joshi", "admin@northstar.demo", pass_hash, "college_admin", "Administration", 0, 0, False, None, False, False, True, now, now),
+        (9, 1, "Platform Governance", "platform@skillgraph.demo", pass_hash, "platform_admin", "Platform Ops", 0, 0, False, None, False, False, True, now, now),
+        (10, 2, "Prof. Vikram Sen", "reviewer@harbor.demo", pass_hash, "reviewer", "Faculty Review Board", 0, 0, False, None, False, False, True, now, now),
+    ]
+    with connection(tenant_id=1) as c1:
+        c1.executemany(
             """
             INSERT INTO users(
                 id, tenant_id, name, email, password_hash, role, branch, cgpa, backlogs,
@@ -270,38 +639,104 @@ def init_db() -> None:
                 github_consent, share_with_recruiters, is_active, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            users,
+            [row for row in users if row[1] == 1],
         )
-        for tenant, user, skills in [
-            (1, 1, ["Python", "SQL", "REST APIs", "Git"]),
-            (1, 2, ["C++", "PCB Design", "Embedded Systems"]),
-            (2, 5, ["Python", "SQL"]),
-        ]:
-            for skill in skills:
-                c.execute(
-                    "INSERT INTO claims(tenant_id, user_id, skill, created_at) VALUES (?, ?, ?, ?)",
-                    (tenant, user, skill, now),
-                )
-        # Seed as DEMO evidence, explicitly not verified. No simulated student is falsely certified.
-        c.executemany(
+        for skill in ("Python", "SQL", "REST APIs", "Git"):
+            c1.execute("INSERT INTO claims(tenant_id, user_id, skill, created_at) VALUES (?, ?, ?, ?)", (1, 1, skill, now))
+        for skill in ("C++", "PCB Design", "Embedded Systems"):
+            c1.execute("INSERT INTO claims(tenant_id, user_id, skill, created_at) VALUES (?, ?, ?, ?)", (1, 2, skill, now))
+        c1.executemany(
             "INSERT INTO evidence(tenant_id, user_id, skill, kind, title, source_url, details, status, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (1, 1, "Python", "project", "Demo: API project source record", "", "Synthetic seed evidence, not externally validated", "submitted", now),
                 (1, 1, "REST APIs", "project", "Demo: REST endpoint design", "", "Synthetic seed evidence, not externally validated", "submitted", now),
                 (1, 2, "PCB Design", "lab", "Demo: PCB design lab record", "", "Synthetic seed evidence, not externally validated", "submitted", now),
-                (2, 5, "Python", "project", "Demo: Python assignment", "", "Synthetic seed evidence, not externally validated", "submitted", now),
             ],
         )
-        c.executemany(
+        c1.executemany(
             "INSERT INTO jobs(id, tenant_id, company, title, role_type, min_cgpa, max_backlogs, required_skills, date_text, rule_version) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (1, 1, "Nimbus Systems", "Backend Developer", "backend", 7.0, 0, json.dumps(["Python", "SQL", "REST APIs"]), "2027-01-12", 1),
                 (2, 1, "Aster Robotics", "Embedded Systems Engineer", "embedded", 7.0, 1, json.dumps(["C++", "Embedded Systems", "PCB Design"]), "2027-01-17", 1),
                 (3, 1, "Bluebird Labs", "Full Stack Engineer", "fullstack", 7.5, 0, json.dumps(["JavaScript", "SQL", "Git"]), "2027-01-20", 1),
-                (4, 2, "Harbor Tech", "Backend Engineer", "backend", 7.5, 0, json.dumps(["Python", "SQL"]), "2027-01-22", 1),
             ],
         )
-        log_event(c, 1, 3, "demo.seed", {"note": "synthetic data only; no skills verified"})
-        log_event(c, 2, 6, "demo.seed", {"note": "synthetic data only; no skills verified"})
+        log_event(c1, 1, 3, "demo.seed", {"note": "synthetic data only; no skills verified"})
+
+    with connection(tenant_id=2) as c2:
+        c2.executemany(
+            """
+            INSERT INTO users(
+                id, tenant_id, name, email, password_hash, role, branch, cgpa, backlogs,
+                academic_verified, academic_verified_at,
+                github_consent, share_with_recruiters, is_active, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [row for row in users if row[1] == 2],
+        )
+        for skill in ("Python", "SQL"):
+            c2.execute("INSERT INTO claims(tenant_id, user_id, skill, created_at) VALUES (?, ?, ?, ?)", (2, 5, skill, now))
+        c2.execute(
+            "INSERT INTO evidence(tenant_id, user_id, skill, kind, title, source_url, details, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (2, 5, "Python", "project", "Demo: Python assignment", "", "Synthetic seed evidence, not externally validated", "submitted", now),
+        )
+        c2.execute(
+            "INSERT INTO jobs(id, tenant_id, company, title, role_type, min_cgpa, max_backlogs, required_skills, date_text, rule_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (4, 2, "Harbor Tech", "Backend Engineer", "backend", 7.5, 0, json.dumps(["Python", "SQL"]), "2027-01-22", 1),
+        )
+        log_event(c2, 2, 6, "demo.seed", {"note": "synthetic data only; no skills verified"})
+
+    if cfg.db_backend == "postgres":
+        with connection(as_owner=True) as cw:
+            for tbl in ("tenants", "users", "jobs"):
+                cw._conn.execute(
+                    f"SELECT setval(pg_get_serial_sequence('skillgraph.{tbl}', 'id'), COALESCE((SELECT MAX(id) FROM skillgraph.{tbl}), 1), true)"
+                )
+
+
+def _init_postgres_db(cfg: Settings) -> None:
+    import psycopg
+
+    schema_sql = PG_SCHEMA_PATH.read_text(encoding="utf-8")
+    with psycopg.connect(cfg.database_url, autocommit=True, connect_timeout=cfg.pg_connect_timeout) as raw:
+        with raw.cursor() as cur:
+            cur.execute("SELECT to_regclass('skillgraph.tenants')")
+            has_schema = cur.fetchone()[0] is not None
+        if not has_schema:
+            raw.execute(schema_sql)
+        raw.execute(
+            """
+            SET search_path TO skillgraph, public;
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version    INTEGER PRIMARY KEY,
+                name       TEXT NOT NULL,
+                checksum   TEXT NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            GRANT SELECT, INSERT ON schema_migrations TO """
+            + cfg.pg_app_role
+        )
+        with raw.cursor() as cur:
+            cur.execute("SET search_path TO skillgraph, public")
+            applied = {int(r[0]) for r in cur.execute("SELECT version FROM schema_migrations").fetchall()}
+            for ver, name, _fn in MIGRATIONS:
+                if ver not in applied:
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (%s, %s, %s, %s)",
+                        (ver, name, _checksum(name), utc_now()),
+                    )
+    _seed_demo_data(cfg)
+
+
+def init_db() -> None:
+    cfg = load_settings()
+    if cfg.db_backend == "postgres":
+        _init_postgres_db(cfg)
+        return
+    with connection() as c:
+        apply_migrations(c)
+    _seed_demo_data(cfg)

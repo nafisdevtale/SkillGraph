@@ -1363,6 +1363,25 @@ def _migration_009_concurrency_and_reviewer_coi(c: sqlite3.Connection) -> None:
     )
 
 
+def _migration_010_shared_rate_limits_and_storage_meta(c: sqlite3.Connection) -> None:
+    """Batch 4: Shared bounded rate-limit counter store."""
+    c.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS shared_rate_limit_counters (
+            bucket_key   TEXT PRIMARY KEY,
+            bucket       TEXT NOT NULL,
+            window_start INTEGER NOT NULL,
+            hit_count    INTEGER NOT NULL DEFAULT 1 CHECK (hit_count >= 1),
+            expires_at   INTEGER NOT NULL,
+            updated_at   TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_rate_limit_expires
+            ON shared_rate_limit_counters(expires_at);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "001_legacy_baseline", _migration_001_legacy_baseline),
     (2, "002_production_hardening_and_triggers", _migration_002_production_hardening),
@@ -1373,6 +1392,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (7, "007_placement_orchestration_engine", _migration_007_placement_orchestration_engine),
     (8, "008_security_audit_and_ops_hardening", _migration_008_security_audit_and_ops_hardening),
     (9, "009_concurrency_and_reviewer_coi", _migration_009_concurrency_and_reviewer_coi),
+    (10, "010_shared_rate_limits_and_storage_meta", _migration_010_shared_rate_limits_and_storage_meta),
 ]
 
 

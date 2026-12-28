@@ -97,7 +97,7 @@ def test_sbom_check_mode_and_mismatch_detection(tmp_path: Path, monkeypatch) -> 
     )
     assert res["ok"] is True
     assert res["installed_match"] is True
-    assert res["component_count"] == 22
+    assert res["component_count"] == 25
 
     # 2. CI-style environment WITHOUT .venv: uses active site-packages (not None) cleanly
     ci_repo = tmp_path / "ci_repo_no_venv"

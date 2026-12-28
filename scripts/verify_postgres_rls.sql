@@ -237,6 +237,23 @@ EXCEPTION WHEN check_violation THEN
 END
 $$;
 
+-- 2f. Pre-auth helper functions work under NOBYPASSRLS and shared rate-limit counter is writable
+DO $$
+DECLARE
+    email_exists BOOLEAN;
+    login_cnt INTEGER;
+BEGIN
+    SELECT skillgraph.check_email_exists('officer@alpha-test.example') INTO email_exists;
+    SELECT count(*) INTO login_cnt FROM skillgraph.lookup_user_for_login('officer@alpha-test.example');
+    IF NOT email_exists OR login_cnt <> 1 THEN
+        RAISE EXCEPTION 'PG_AUTH_HELPER_FAIL: exists=%, cnt=%', email_exists, login_cnt;
+    END IF;
+    INSERT INTO skillgraph.shared_rate_limit_counters (bucket_key, bucket, window_start, hit_count, expires_at)
+    VALUES ('test:0:hash', 'auth', 0, 1, 60)
+    ON CONFLICT (bucket_key) DO UPDATE SET hit_count = shared_rate_limit_counters.hit_count + 1;
+END
+$$;
+
 \echo 'SKILLGRAPH_PG_RLS_VERIFY_OK'
 
 ROLLBACK;

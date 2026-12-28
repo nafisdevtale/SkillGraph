@@ -41,14 +41,27 @@ from .security import (
     validate_password_strength,
     validate_upload,
 )
+from .storage import (
+    StorageBackendError,
+    StorageKeyError,
+    StorageNotFoundError,
+    assert_tenant_key_ownership,
+    get_storage_backend,
+)
 from .store import (
     as_dict,
+    bind_request_tenant_box,
     build_audit_checkpoint,
+    close_db_pools,
     connection,
     init_db,
+    is_postgres,
     log_event,
     log_platform_event,
     log_security_failure,
+    pg_pool_stats,
+    set_request_tenant_id,
+    unbind_request_tenant_box,
     utc_now,
     verify_platform_audit,
 )
@@ -478,21 +491,31 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     return bytes(buf)
 
 
+_APP_START_MONO = time.monotonic()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     cfg = validate_production_config(load_settings())
     configure_logging(cfg.log_format)
-    store.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    if cfg.storage_backend == "local":
+        store.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     init_db()
     log_structured(
         "info",
         "app.startup",
         env=cfg.env,
+        db_backend=cfg.db_backend,
+        storage_backend=cfg.storage_backend,
+        rate_limit_backend=rate_limiter.status().get("backend"),
         enable_demo=cfg.enable_demo,
         ai_model_in_use=False,
         agents_implemented=False,
     )
-    yield
+    try:
+        yield
+    finally:
+        close_db_pools()
 
 
 app = FastAPI(
@@ -554,51 +577,65 @@ async def security_and_logging_middleware(request: Request, call_next):
     request.state.request_id = req_id
     path = request.url.path
     start = time.monotonic()
+    tenant_tok = bind_request_tenant_box(None)
 
-    if path.startswith("/api/") and not path.startswith("/api/health"):
-        ip = _client_ip(request)
-        bucket = "auth" if path.startswith("/api/auth/") else "api"
-        limit = cfg.auth_rate_limit_per_min if bucket == "auth" else cfg.rate_limit_per_min
-        allowed, retry_after = rate_limiter.allow(bucket, ip, limit, window_seconds=60)
-        if not allowed:
+    try:
+        if path.startswith("/api/") and not path.startswith("/api/health"):
+            ip = _client_ip(request)
+            if path.startswith("/api/auth/"):
+                bucket = "auth"
+                limit = cfg.auth_rate_limit_per_min
+            elif path.endswith("/attachments") and request.method == "POST":
+                bucket = "upload"
+                limit = min(cfg.rate_limit_per_min, 60)
+            elif path in ("/api/me/erasure", "/api/auth/change-password") and request.method == "POST":
+                bucket = "sensitive"
+                limit = cfg.auth_rate_limit_per_min
+            else:
+                bucket = "api"
+                limit = cfg.rate_limit_per_min
+            allowed, retry_after = rate_limiter.allow(bucket, ip, limit, window_seconds=60)
+            if not allowed:
+                resp = JSONResponse(
+                    status_code=429,
+                    content={"detail": "Too many requests. Please try again later.", "request_id": req_id},
+                    headers={"Retry-After": str(retry_after)},
+                )
+                _security_headers(resp, path, cfg.cookie_secure, req_id)
+                return resp
+
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            log_structured(
+                "error",
+                "http.unhandled_error",
+                request_id=req_id,
+                method=request.method,
+                path=path,
+                error_type=type(exc).__name__,
+            )
             resp = JSONResponse(
-                status_code=429,
-                content={"detail": "Too many requests. Please try again later.", "request_id": req_id},
-                headers={"Retry-After": str(retry_after)},
+                status_code=500,
+                content={"detail": "Internal server error", "request_id": req_id},
             )
             _security_headers(resp, path, cfg.cookie_secure, req_id)
             return resp
 
-    try:
-        response = await call_next(request)
-    except Exception as exc:
+        duration_ms = round((time.monotonic() - start) * 1000, 2)
+        _security_headers(response, path, cfg.cookie_secure, req_id)
         log_structured(
-            "error",
-            "http.unhandled_error",
+            "info",
+            "http.request",
             request_id=req_id,
             method=request.method,
             path=path,
-            error_type=type(exc).__name__,
+            status=response.status_code,
+            duration_ms=duration_ms,
         )
-        resp = JSONResponse(
-            status_code=500,
-            content={"detail": "Internal server error", "request_id": req_id},
-        )
-        _security_headers(resp, path, cfg.cookie_secure, req_id)
-        return resp
-
-    duration_ms = round((time.monotonic() - start) * 1000, 2)
-    _security_headers(response, path, cfg.cookie_secure, req_id)
-    log_structured(
-        "info",
-        "http.request",
-        request_id=req_id,
-        method=request.method,
-        path=path,
-        status=response.status_code,
-        duration_ms=duration_ms,
-    )
-    return response
+        return response
+    finally:
+        unbind_request_tenant_box(tenant_tok)
 
 
 @app.get("/", include_in_schema=False)
@@ -675,21 +712,30 @@ def principal(
         uid = int(data["uid"])
         jti = str(data["jti"])
         now = utc_now()
-        with connection() as c:
-            sess = c.execute(
-                "SELECT jti, user_id, tenant_id, csrf_token, expires_at, revoked_at "
-                "FROM sessions WHERE jti=? AND user_id=?",
-                (jti, uid),
-            ).fetchone()
-            if not sess or sess["revoked_at"] is not None or sess["expires_at"] <= now:
-                raise ValueError("session_revoked")
-            u = c.execute(
-                "SELECT u.id, u.tenant_id, u.name, u.email, u.role, u.branch, u.cgpa, u.backlogs, "
-                "u.academic_verified, u.academic_verified_at, "
-                "u.github_consent, u.share_with_recruiters, u.is_active, u.erased_at, t.status AS tenant_status "
-                "FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id=?",
-                (uid,),
-            ).fetchone()
+        with connection(tenant_id=None) as c:
+            if is_postgres(cfg):
+                sess = c.execute(
+                    "SELECT * FROM skillgraph.lookup_session_and_user(?, ?)",
+                    (jti, uid),
+                ).fetchone()
+                if not sess or sess["revoked_at"] is not None or sess["expires_at"] <= now:
+                    raise ValueError("session_revoked")
+                u = sess
+            else:
+                sess = c.execute(
+                    "SELECT jti, user_id, tenant_id, csrf_token, expires_at, revoked_at "
+                    "FROM sessions WHERE jti=? AND user_id=?",
+                    (jti, uid),
+                ).fetchone()
+                if not sess or sess["revoked_at"] is not None or sess["expires_at"] <= now:
+                    raise ValueError("session_revoked")
+                u = c.execute(
+                    "SELECT u.id, u.tenant_id, u.name, u.email, u.role, u.branch, u.cgpa, u.backlogs, "
+                    "u.academic_verified, u.academic_verified_at, "
+                    "u.github_consent, u.share_with_recruiters, u.is_active, u.erased_at, t.status AS tenant_status "
+                    "FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id=?",
+                    (uid,),
+                ).fetchone()
         if not u or not u["is_active"] or u["erased_at"] is not None:
             raise ValueError("inactive_user")
         if u["tenant_status"] != "active" and u["role"] != "platform_admin":
@@ -713,9 +759,16 @@ def principal(
             raise HTTPException(403, "CSRF token missing or invalid")
 
     user_dict = as_dict(u)
+    user_dict.setdefault("id", uid)
     user_dict.pop("is_active", None)
     user_dict.pop("erased_at", None)
     user_dict.pop("tenant_status", None)
+    user_dict.pop("jti", None)
+    user_dict.pop("user_id", None)
+    user_dict.pop("csrf_token", None)
+    user_dict.pop("expires_at", None)
+    user_dict.pop("revoked_at", None)
+    set_request_tenant_id(int(user_dict["tenant_id"]))
     user_dict["_session_jti"] = jti
     user_dict["_csrf_token"] = sess["csrf_token"]
     return user_dict
@@ -746,7 +799,7 @@ def student_scope(u, student_id: int):
     with connection() as c:
         st = c.execute(
             "SELECT id, tenant_id, name, branch, cgpa, backlogs, academic_verified, academic_verified_at, share_with_recruiters "
-            "FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+            "FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL",
             (student_id, u["tenant_id"]),
         ).fetchone()
     if not st:
@@ -1182,12 +1235,14 @@ class RetentionRunInput(BaseModel):
 # ---------- Health & Demo ----------
 
 @app.get("/api/health")
+@app.get("/api/health/live")
 def health():
     cfg = load_settings()
     return {
         "status": "ok",
         "prototype": not cfg.is_production,
         "environment": cfg.env,
+        "uptime_seconds": round(time.monotonic() - _APP_START_MONO, 2),
         "ai_model_in_use": False,
         "agents_implemented": False,
         "ai_status": "disabled_not_implemented",
@@ -1199,30 +1254,33 @@ def health_ready():
     checks: dict[str, object] = {}
     ready = True
     try:
-        with connection() as c:
-            c.execute("SELECT 1").fetchone()
-            applied = get_applied_migrations(c)
-            expected_max = max(v for v, _, _ in MIGRATIONS)
-            current_max = max((m["version"] for m in applied), default=0)
-            checks["database"] = "ok"
-            checks["schema_version"] = current_max
-            checks["migrations_current"] = current_max >= expected_max
-            if not checks["migrations_current"]:
+        db_info = store.check_db_readiness()
+        checks["database"] = db_info["database"]
+        checks["db_backend"] = db_info["backend"]
+        checks["schema_version"] = db_info["schema_version"]
+        checks["migrations_current"] = db_info["migrations_current"]
+        if db_info["backend"] == "postgres":
+            checks["rls_active"] = db_info["rls_active"]
+            if not db_info["rls_active"]:
                 ready = False
+        if not checks["migrations_current"]:
+            ready = False
     except Exception as exc:
         checks["database"] = f"error:{type(exc).__name__}"
         ready = False
 
     try:
-        store.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-        probe = store.UPLOAD_DIR / f".probe_{secrets.token_hex(6)}"
-        probe.write_bytes(b"ok")
-        probe.unlink(missing_ok=True)
-        checks["upload_storage"] = "ok"
-    except OSError as exc:
+        st_info = get_storage_backend().health_check()
+        checks["upload_storage"] = st_info["status"]
+        checks["storage_backend"] = st_info["backend"]
+    except Exception as exc:
         checks["upload_storage"] = f"error:{type(exc).__name__}"
+        checks["storage_backend"] = load_settings().storage_backend
         ready = False
 
+    rl_info = rate_limiter.status()
+    checks["rate_limiter"] = rl_info["status"]
+    checks["rate_limit_backend"] = rl_info["backend"]
     checks["ai_agents"] = "disabled_not_implemented"
     status_code = 200 if ready else 503
     return JSONResponse(status_code=status_code, content={"ready": ready, "checks": checks})
@@ -1278,22 +1336,25 @@ def register(body: RegisterInput, request: Request):
     if pw_errors:
         raise HTTPException(422, " ".join(pw_errors))
     now = utc_now()
-    with connection() as c:
+    with connection(tenant_id=body.tenant_id) as c:
         t = c.execute("SELECT id, status FROM tenants WHERE id=?", (body.tenant_id,)).fetchone()
         if not t or t["status"] != "active":
             raise HTTPException(404, "Active college workspace not found")
-        existing = c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
-        if existing:
+        if is_postgres(cfg):
+            exists_flag = bool(c.execute("SELECT skillgraph.check_email_exists(?) AS f", (email,)).fetchone()["f"])
+        else:
+            exists_flag = bool(c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone())
+        if exists_flag:
             raise HTTPException(409, "An account with this email already exists")
         # Always force student role on self-registration — no privilege escalation.
-        # Academic standing starts unverified (NULL/0) until confirmed by the college.
+        # Academic standing starts unverified (NULL/False) until confirmed by the college.
         cur = c.execute(
             """
             INSERT INTO users(
                 tenant_id, name, email, password_hash, role, branch, cgpa, backlogs,
                 academic_verified, academic_verified_at,
                 github_consent, share_with_recruiters, is_active, created_at, updated_at, password_changed_at
-            ) VALUES (?, ?, ?, ?, 'student', ?, NULL, NULL, 0, NULL, 0, 0, 1, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, 'student', ?, NULL, NULL, FALSE, NULL, FALSE, FALSE, TRUE, ?, ?, ?)
             """,
             (body.tenant_id, body.name.strip(), email, pw_hash(body.password), body.branch.strip(), now, now, now),
         )
@@ -1309,44 +1370,59 @@ def login(body: Login, request: Request, response: Response):
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat(timespec="seconds")
 
-    with connection() as c:
-        r = c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-        if not r:
-            pw_check(body.password, _DUMMY_PW_HASH)
-            log_security_failure(
-                tenant_id=None,
-                actor_id=None,
-                operation="POST:/api/auth/login",
-                failure_code="AUTH_UNKNOWN_ACCOUNT",
-                http_status=401,
-                detail="Login attempt for unknown account",
-            )
-            raise HTTPException(401, "Invalid login")
-        if r["erased_at"] is not None or not r["is_active"]:
-            pw_check(body.password, r["password_hash"])
-            log_security_failure(
-                tenant_id=r["tenant_id"],
-                actor_id=r["id"],
-                operation="POST:/api/auth/login",
-                failure_code="AUTH_INACTIVE_OR_ERASED",
-                http_status=401,
-                detail="Login attempt on inactive or erased account",
-            )
-            raise HTTPException(401, "Invalid login")
-        if r["locked_until"] and r["locked_until"] > now:
-            log_security_failure(
-                tenant_id=r["tenant_id"],
-                actor_id=r["id"],
-                operation="POST:/api/auth/login",
-                failure_code="AUTH_ACCOUNT_LOCKED",
-                http_status=429,
-                detail="Login attempt while account locked",
-            )
-            raise HTTPException(
-                429,
-                "Account temporarily locked due to repeated failed attempts. Try again later.",
-                headers={"Retry-After": str(cfg.lockout_seconds)},
-            )
+    id_bucket_key = f"login:{hashlib.sha256(email.encode('utf-8')).hexdigest()[:24]}"
+    id_allowed, id_retry = rate_limiter.allow("auth_identity", id_bucket_key, cfg.auth_rate_limit_per_min, window_seconds=60)
+    if not id_allowed:
+        raise HTTPException(
+            429,
+            "Too many login attempts for this identity. Please try again later.",
+            headers={"Retry-After": str(id_retry)},
+        )
+
+    with connection(tenant_id=None) as c0:
+        if is_postgres(cfg):
+            r = c0.execute("SELECT * FROM skillgraph.lookup_user_for_login(?)", (email,)).fetchone()
+        else:
+            r = c0.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+
+    if not r:
+        pw_check(body.password, _DUMMY_PW_HASH)
+        log_security_failure(
+            tenant_id=None,
+            actor_id=None,
+            operation="POST:/api/auth/login",
+            failure_code="AUTH_UNKNOWN_ACCOUNT",
+            http_status=401,
+            detail="Login attempt for unknown account",
+        )
+        raise HTTPException(401, "Invalid login")
+    if r["erased_at"] is not None or not r["is_active"]:
+        pw_check(body.password, r["password_hash"])
+        log_security_failure(
+            tenant_id=r["tenant_id"],
+            actor_id=r["id"],
+            operation="POST:/api/auth/login",
+            failure_code="AUTH_INACTIVE_OR_ERASED",
+            http_status=401,
+            detail="Login attempt on inactive or erased account",
+        )
+        raise HTTPException(401, "Invalid login")
+    if r["locked_until"] and r["locked_until"] > now:
+        log_security_failure(
+            tenant_id=r["tenant_id"],
+            actor_id=r["id"],
+            operation="POST:/api/auth/login",
+            failure_code="AUTH_ACCOUNT_LOCKED",
+            http_status=429,
+            detail="Login attempt while account locked",
+        )
+        raise HTTPException(
+            429,
+            "Account temporarily locked due to repeated failed attempts. Try again later.",
+            headers={"Retry-After": str(cfg.lockout_seconds)},
+        )
+
+    with connection(tenant_id=r["tenant_id"]) as c:
         if not pw_check(body.password, r["password_hash"]):
             attempts = int(r["failed_login_attempts"] or 0) + 1
             locked_until = (
@@ -1570,7 +1646,7 @@ def students(u=Depends(principal)):
         out = []
         for row in c.execute(
             "SELECT id, name, branch, cgpa, backlogs, academic_verified, academic_verified_at FROM users "
-            "WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL ORDER BY name",
+            "WHERE tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL ORDER BY name",
             (u["tenant_id"],),
         ):
             s = as_dict(row)
@@ -1965,7 +2041,7 @@ def _recalculate_for_student(
                 job["rule_version"],
                 prev_status,
                 e["status"],
-                int(e["eligible"]),
+                bool(e["eligible"]),
                 json.dumps(changed_criteria),
                 json.dumps(evidence_refs),
                 app_note,
@@ -2080,7 +2156,8 @@ def add_evidence(
 @app.delete("/api/evidence/{evidence_id}")
 def withdraw_evidence(evidence_id: int, u=Depends(principal)):
     role_check(u, "student")
-    files_to_remove: list[Path] = []
+    storage = get_storage_backend()
+    keys_to_remove: list[str] = []
     with connection() as c:
         ev = c.execute(
             "SELECT id, user_id, status FROM evidence WHERE id=? AND tenant_id=?",
@@ -2095,7 +2172,7 @@ def withdraw_evidence(evidence_id: int, u=Depends(principal)):
             (evidence_id, u["tenant_id"]),
         ).fetchall()
         for att in att_rows:
-            files_to_remove.append(_safe_tenant_upload_path(u["tenant_id"], Path(att["storage_relpath"]).name))
+            keys_to_remove.append(assert_tenant_key_ownership(att["storage_relpath"], u["tenant_id"]))
         linked_actions = [
             r["action_id"]
             for r in c.execute(
@@ -2124,14 +2201,14 @@ def withdraw_evidence(evidence_id: int, u=Depends(principal)):
             u["tenant_id"],
             u["id"],
             "evidence.withdrawn",
-            {"evidence_id": evidence_id, "attachments_removed": len(files_to_remove), "unlinked_actions": len(linked_actions)},
+            {"evidence_id": evidence_id, "attachments_removed": len(keys_to_remove), "unlinked_actions": len(linked_actions)},
         )
-    for fp in files_to_remove:
         try:
-            fp.unlink(missing_ok=True)
-        except OSError:
-            pass
-    return {"deleted": True, "id": evidence_id, "attachments_removed": len(files_to_remove)}
+            for key in keys_to_remove:
+                storage.delete_object(key, tenant_id=u["tenant_id"])
+        except StorageBackendError:
+            raise HTTPException(503, "Storage backend unavailable during evidence withdrawal reconciliation")
+    return {"deleted": True, "id": evidence_id, "attachments_removed": len(keys_to_remove)}
 
 
 @app.get("/api/reviews/rubrics")
@@ -2150,7 +2227,7 @@ def evidence_review_queue(
 ):
     role_check(u, "reviewer", "officer", "college_admin")
     clamped_limit = max(1, min(limit, 200))
-    where = ["e.tenant_id=?", "st.is_active=1", "st.erased_at IS NULL"]
+    where = ["e.tenant_id=?", "st.is_active=TRUE", "st.erased_at IS NULL"]
     params: list = [u["tenant_id"]]
     if status != "all":
         where.append("e.status=?")
@@ -2273,10 +2350,26 @@ def _store_attachment_bytes(evidence_id: int, filename: str, content_type: str, 
             raise HTTPException(413, "Student total attachment storage quota (25 MB) exceeded")
 
         stored_name = f"{uuid.uuid4().hex}{meta['safe_ext']}"
-        dest = _safe_tenant_upload_path(u["tenant_id"], stored_name)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
         rel_path = f"{u['tenant_id']}/{stored_name}"
+        storage = get_storage_backend()
+        try:
+            storage.put_object(
+                rel_path,
+                data,
+                content_type=meta["mime_type"],
+                tenant_id=u["tenant_id"],
+                metadata={"evidence_id": str(evidence_id), "sha256": meta["sha256"]},
+            )
+        except StorageBackendError as exc:
+            log_security_failure(
+                tenant_id=u["tenant_id"],
+                actor_id=u["id"],
+                operation="POST:/api/evidence/attachments",
+                failure_code="STORAGE_BACKEND_UNAVAILABLE",
+                http_status=503,
+                detail=f"Attachment storage write error: {type(exc).__name__}",
+            )
+            raise HTTPException(503, "Private attachment storage is temporarily unavailable")
 
         try:
             cur = c.execute(
@@ -2306,7 +2399,10 @@ def _store_attachment_bytes(evidence_id: int, filename: str, content_type: str, 
                 {"evidence_id": evidence_id, "attachment_id": cur.lastrowid, "sha256": meta["sha256"], "size_bytes": meta["size_bytes"]},
             )
         except Exception:
-            dest.unlink(missing_ok=True)
+            try:
+                storage.delete_object(rel_path, tenant_id=u["tenant_id"])
+            except Exception:
+                pass
             raise
 
     return {
@@ -2383,13 +2479,19 @@ def download_attachment(evidence_id: int, att_id: int, u=Depends(principal)):
         ).fetchone()
     if not att:
         raise HTTPException(404, "Attachment not found")
-    stored_name = Path(att["storage_relpath"]).name
-    path = _safe_tenant_upload_path(u["tenant_id"], stored_name)
-    if not path.is_file():
+    storage = get_storage_backend()
+    try:
+        obj_key = assert_tenant_key_ownership(att["storage_relpath"], u["tenant_id"])
+        blob = storage.get_object(obj_key, tenant_id=u["tenant_id"])
+    except StorageKeyError:
+        raise HTTPException(403, "Attachment tenant boundary violation")
+    except StorageNotFoundError:
         raise HTTPException(404, "Attachment file unavailable")
+    except StorageBackendError:
+        raise HTTPException(503, "Private attachment storage is temporarily unavailable")
     safe_name = att["original_filename"].replace('"', "").replace("\r", "").replace("\n", "")
     return Response(
-        content=path.read_bytes(),
+        content=blob,
         media_type=att["mime_type"],
         headers={
             "Content-Disposition": f'attachment; filename="{safe_name}"',
@@ -2586,11 +2688,11 @@ def consent(body: ConsentInput, u=Depends(principal)):
         if body.github_consent is not None:
             c.execute(
                 "UPDATE users SET github_consent=?, updated_at=? WHERE id=? AND tenant_id=?",
-                (int(body.github_consent), now, u["id"], u["tenant_id"]),
+                (bool(body.github_consent), now, u["id"], u["tenant_id"]),
             )
             c.execute(
                 "INSERT INTO consent_history(tenant_id, user_id, consent_type, granted, recorded_at) VALUES (?, ?, 'github_import', ?, ?)",
-                (u["tenant_id"], u["id"], int(body.github_consent), now),
+                (u["tenant_id"], u["id"], bool(body.github_consent), now),
             )
             if not body.github_consent:
                 c.execute(
@@ -2600,11 +2702,11 @@ def consent(body: ConsentInput, u=Depends(principal)):
         if body.share_with_recruiters is not None:
             c.execute(
                 "UPDATE users SET share_with_recruiters=?, updated_at=? WHERE id=? AND tenant_id=?",
-                (int(body.share_with_recruiters), now, u["id"], u["tenant_id"]),
+                (bool(body.share_with_recruiters), now, u["id"], u["tenant_id"]),
             )
             c.execute(
                 "INSERT INTO consent_history(tenant_id, user_id, consent_type, granted, recorded_at) VALUES (?, ?, 'recruiter_share', ?, ?)",
-                (u["tenant_id"], u["id"], int(body.share_with_recruiters), now),
+                (u["tenant_id"], u["id"], bool(body.share_with_recruiters), now),
             )
         log_event(
             c,
@@ -2745,7 +2847,8 @@ def data_export(u=Depends(principal)):
 def erase_my_account(body: ErasureInput, response: Response, u=Depends(principal)):
     role_check(u, "student")
     now = utc_now()
-    files_to_remove: list[Path] = []
+    storage = get_storage_backend()
+    keys_to_remove: list[str] = []
     with connection() as c:
         row = c.execute("SELECT password_hash FROM users WHERE id=?", (u["id"],)).fetchone()
         if not row or not pw_check(body.password, row["password_hash"]):
@@ -2757,7 +2860,7 @@ def erase_my_account(body: ErasureInput, response: Response, u=Depends(principal
             (u["tenant_id"], u["id"], u["tenant_id"]),
         ).fetchall()
         for att in att_rows:
-            files_to_remove.append(_safe_tenant_upload_path(u["tenant_id"], Path(att["storage_relpath"]).name))
+            keys_to_remove.append(assert_tenant_key_ownership(att["storage_relpath"], u["tenant_id"]))
 
         c.execute(
             "DELETE FROM evidence_attachments WHERE tenant_id=? AND evidence_id IN "
@@ -2836,22 +2939,22 @@ def erase_my_account(body: ErasureInput, response: Response, u=Depends(principal
             """
             UPDATE users
             SET name=?, email=?, password_hash=?, branch=NULL, cgpa=NULL, backlogs=NULL,
-                academic_verified=0, academic_verified_by=NULL, academic_verified_at=NULL,
-                github_consent=0, share_with_recruiters=0, is_active=0, erased_at=?, updated_at=?
+                academic_verified=FALSE, academic_verified_by=NULL, academic_verified_at=NULL,
+                github_consent=FALSE, share_with_recruiters=FALSE, is_active=FALSE, erased_at=?, updated_at=?
             WHERE id=? AND tenant_id=?
             """,
             (f"Erased Student #{u['id']}", erased_email, pw_hash(secrets.token_urlsafe(32)), now, now, u["id"], u["tenant_id"]),
         )
         c.execute("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now, u["id"]))
-        log_event(c, u["tenant_id"], u["id"], "privacy.account_erased", {"files_removed": len(files_to_remove)})
-
-    for fp in files_to_remove:
+        log_event(c, u["tenant_id"], u["id"], "privacy.account_erased", {"files_removed": len(keys_to_remove)})
         try:
-            fp.unlink(missing_ok=True)
-        except OSError:
-            pass
+            for key in keys_to_remove:
+                storage.delete_object(key, tenant_id=u["tenant_id"])
+        except StorageBackendError:
+            raise HTTPException(503, "Private storage backend unavailable during account erasure")
+
     response.delete_cookie(SESSION_COOKIE, path="/")
-    return {"erased": True, "files_removed": len(files_to_remove), "erased_at": now}
+    return {"erased": True, "files_removed": len(keys_to_remove), "erased_at": now}
 
 
 @app.post("/api/github/public-repo")
@@ -3229,7 +3332,7 @@ TASKS = {
 def eligibility(c, u, student_id: int, job: dict):
     student = c.execute(
         "SELECT branch, cgpa, backlogs, academic_verified, academic_verified_at "
-        "FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+        "FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL",
         (student_id, u["tenant_id"]),
     ).fetchone()
     if not student:
@@ -4588,7 +4691,7 @@ def app_decision(
                     "required_skill_levels": snap.get("required_skill_levels", {}),
                 }
                 st_row = c.execute(
-                    "SELECT id FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+                    "SELECT id FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL",
                     (application["user_id"], u["tenant_id"]),
                 ).fetchone()
                 live_check = eligibility(c, u, application["user_id"], snap_job) if st_row else {"eligible": False, "reasons": ["Student inactive or erased"]}
@@ -5560,7 +5663,7 @@ def officer_operations_dashboard(u=Depends(principal)):
             (u["tenant_id"],),
         ).fetchone()["n"]
         unverified_acad = c.execute(
-            "SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL AND academic_verified=0",
+            "SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL AND academic_verified=FALSE",
             (u["tenant_id"],),
         ).fetchone()["n"]
         open_appeals = c.execute(
@@ -5736,7 +5839,7 @@ def candidates(
         out = []
         for r in c.execute(
             "SELECT id, name, branch FROM users "
-            "WHERE tenant_id=? AND role='student' AND share_with_recruiters=1 AND is_active=1 AND erased_at IS NULL "
+            "WHERE tenant_id=? AND role='student' AND share_with_recruiters=TRUE AND is_active=TRUE AND erased_at IS NULL "
             "ORDER BY name",
             (u["tenant_id"],),
         ):
@@ -5790,7 +5893,7 @@ def candidate_dossier(student_id: int, u=Depends(principal)):
     with connection() as c:
         r = c.execute(
             "SELECT id, name, branch FROM users "
-            "WHERE id=? AND tenant_id=? AND role='student' AND share_with_recruiters=1 AND is_active=1 AND erased_at IS NULL",
+            "WHERE id=? AND tenant_id=? AND role='student' AND share_with_recruiters=TRUE AND is_active=TRUE AND erased_at IS NULL",
             (student_id, u["tenant_id"]),
         ).fetchone()
         if not r:
@@ -5855,17 +5958,22 @@ def provision_college_user(body: ProvisionUserInput, u=Depends(principal)):
     if body.role == "student":
         cgpa_val = body.cgpa
         backlogs_val = body.backlogs
-        acad_ver = 1 if (body.academic_verified is True or (body.academic_verified is None and cgpa_val is not None and backlogs_val is not None)) else 0
+        acad_ver = bool(body.academic_verified is True or (body.academic_verified is None and cgpa_val is not None and backlogs_val is not None))
         acad_ver_by = u["id"] if acad_ver else None
         acad_ver_at = now if acad_ver else None
     else:
         cgpa_val = 0
         backlogs_val = 0
-        acad_ver = 0
+        acad_ver = False
         acad_ver_by = None
         acad_ver_at = None
+    cfg = load_settings()
     with connection() as c:
-        if c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone():
+        if is_postgres(cfg):
+            exists_flag = bool(c.execute("SELECT skillgraph.check_email_exists(?) AS f", (email,)).fetchone()["f"])
+        else:
+            exists_flag = bool(c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone())
+        if exists_flag:
             raise HTTPException(409, "An account with this email already exists")
         cur = c.execute(
             """
@@ -5873,7 +5981,7 @@ def provision_college_user(body: ProvisionUserInput, u=Depends(principal)):
                 tenant_id, name, email, password_hash, role, branch, cgpa, backlogs,
                 academic_verified, academic_verified_by, academic_verified_at,
                 github_consent, share_with_recruiters, is_active, created_at, updated_at, password_changed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, FALSE, TRUE, ?, ?, ?)
             """,
             (
                 u["tenant_id"],
@@ -5904,7 +6012,7 @@ def verify_student_academics(student_id: int, body: VerifyAcademicsInput, u=Depe
     note_sha256 = hashlib.sha256(note_clean.encode("utf-8")).hexdigest()
     with connection() as c:
         target = c.execute(
-            "SELECT id, name FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+            "SELECT id, name FROM users WHERE id=? AND tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL",
             (student_id, u["tenant_id"]),
         ).fetchone()
         if not target:
@@ -5912,7 +6020,7 @@ def verify_student_academics(student_id: int, body: VerifyAcademicsInput, u=Depe
         c.execute(
             """
             UPDATE users
-            SET branch=?, cgpa=?, backlogs=?, academic_verified=1,
+            SET branch=?, cgpa=?, backlogs=?, academic_verified=TRUE,
                 academic_verified_by=?, academic_verified_at=?, updated_at=?
             WHERE id=? AND tenant_id=?
             """,
@@ -6101,7 +6209,7 @@ def officer_applications_overview(
 
         unverified_rows = c.execute(
             "SELECT id, name, email, branch, cgpa, backlogs, created_at "
-            "FROM users WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL AND academic_verified=0 "
+            "FROM users WHERE tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL AND academic_verified=FALSE "
             "ORDER BY created_at DESC",
             (u["tenant_id"],),
         ).fetchall()
@@ -6127,11 +6235,11 @@ def update_college_user(user_id: int, body: UpdateCollegeUserInput, u=Depends(pr
         ).fetchone()
         if not target or target["role"] == "platform_admin":
             raise HTTPException(404, "User not found")
-        new_active = int(body.is_active) if body.is_active is not None else target["is_active"]
+        new_active = bool(body.is_active) if body.is_active is not None else bool(target["is_active"])
         new_branch = body.branch.strip() if body.branch is not None else target["branch"]
         new_cgpa = body.cgpa if (body.cgpa is not None and target["role"] == "student") else target["cgpa"]
         new_backlogs = body.backlogs if (body.backlogs is not None and target["role"] == "student") else target["backlogs"]
-        acad_ver = target["academic_verified"]
+        acad_ver = bool(target["academic_verified"])
         acad_ver_by = target["academic_verified_by"]
         acad_ver_at = target["academic_verified_at"]
         if (
@@ -6140,7 +6248,7 @@ def update_college_user(user_id: int, body: UpdateCollegeUserInput, u=Depends(pr
             and new_cgpa is not None
             and new_backlogs is not None
         ):
-            acad_ver = 1
+            acad_ver = True
             acad_ver_by = u["id"]
             acad_ver_at = now
         c.execute(
@@ -6176,7 +6284,7 @@ def analytics(u=Depends(principal)):
         all_students = [
             as_dict(r)
             for r in c.execute(
-                "SELECT id, name, branch FROM users WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+                "SELECT id, name, branch FROM users WHERE tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL",
                 (u["tenant_id"],),
             )
         ]
@@ -6228,7 +6336,7 @@ def college_skill_demand(u=Depends(principal)):
         students_list = [
             r["id"]
             for r in c.execute(
-                "SELECT id FROM users WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL",
+                "SELECT id FROM users WHERE tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL",
                 (u["tenant_id"],),
             )
         ]
@@ -6406,30 +6514,31 @@ def admin_security_failures(limit: int = 50, u=Depends(principal)):
 @app.get("/api/admin/overview")
 def admin_overview(u=Depends(principal)):
     role_check(u, "platform_admin")
-    with connection() as c:
+    with connection(tenant_id=None) as c:
         tenants = c.execute("SELECT id, name, slug, status FROM tenants ORDER BY id ASC").fetchall()
-        summaries = []
-        for t in tenants:
-            tid = t["id"]
-            user_count = c.execute("SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND is_active=1", (tid,)).fetchone()["n"]
-            student_count = c.execute("SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND role='student' AND is_active=1", (tid,)).fetchone()["n"]
-            drive_count = c.execute("SELECT COUNT(*) AS n FROM jobs WHERE tenant_id=?", (tid,)).fetchone()["n"]
-            ev_count = c.execute("SELECT COUNT(*) AS n FROM evidence WHERE tenant_id=?", (tid,)).fetchone()["n"]
-            audit_check = _verify_tenant_audit(c, tid)
-            summaries.append(
-                {
-                    "tenant_id": tid,
-                    "name": t["name"],
-                    "slug": t["slug"],
-                    "status": t["status"],
-                    "active_users": user_count,
-                    "active_students": student_count,
-                    "drives": drive_count,
-                    "evidence_items": ev_count,
-                    "audit_integrity": audit_check["integrity"],
-                    "audit_events": audit_check["events_checked"],
-                }
-            )
+    summaries = []
+    for t in tenants:
+        tid = int(t["id"])
+        with connection(tenant_id=tid) as ct:
+            user_count = ct.execute("SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND is_active=TRUE", (tid,)).fetchone()["n"]
+            student_count = ct.execute("SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND role='student' AND is_active=TRUE", (tid,)).fetchone()["n"]
+            drive_count = ct.execute("SELECT COUNT(*) AS n FROM jobs WHERE tenant_id=?", (tid,)).fetchone()["n"]
+            ev_count = ct.execute("SELECT COUNT(*) AS n FROM evidence WHERE tenant_id=?", (tid,)).fetchone()["n"]
+            audit_check = _verify_tenant_audit(ct, tid)
+        summaries.append(
+            {
+                "tenant_id": tid,
+                "name": t["name"],
+                "slug": t["slug"],
+                "status": t["status"],
+                "active_users": user_count,
+                "active_students": student_count,
+                "drives": drive_count,
+                "evidence_items": ev_count,
+                "audit_integrity": audit_check["integrity"],
+                "audit_events": audit_check["events_checked"],
+            }
+        )
     return {
         "tenants": summaries,
         "pii_exposed": False,
@@ -6437,55 +6546,104 @@ def admin_overview(u=Depends(principal)):
     }
 
 
+@app.get("/api/admin/ops/status")
+def admin_ops_status(u=Depends(principal)):
+    role_check(u, "platform_admin")
+    cfg = load_settings()
+    now_dt = datetime.now(timezone.utc)
+    since_24h = (now_dt - timedelta(days=1)).isoformat(timespec="seconds")
+    try:
+        db_info = store.check_db_readiness()
+    except Exception as exc:
+        db_info = {"backend": cfg.db_backend, "database": f"error:{type(exc).__name__}"}
+    try:
+        storage_info = get_storage_backend(cfg).health_check()
+    except Exception as exc:
+        storage_info = {"backend": cfg.storage_backend, "status": f"error:{type(exc).__name__}"}
+    rl_info = rate_limiter.status()
+
+    with connection(tenant_id=None) as c:
+        sec_24h = c.execute(
+            "SELECT COUNT(*) AS n FROM security_failure_audit WHERE created_at >= ?",
+            (since_24h,),
+        ).fetchone()["n"]
+        last_ret = c.execute(
+            "SELECT created_at, payload FROM platform_audit_events "
+            "WHERE action='platform.retention_run' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    return {
+        "service_status": "ok",
+        "environment": cfg.env,
+        "uptime_seconds": round(time.monotonic() - _APP_START_MONO, 2),
+        "database": db_info,
+        "storage": storage_info,
+        "rate_limiter": rl_info,
+        "security_failures_last_24h": int(sec_24h),
+        "last_retention_run": {
+            "at": last_ret["created_at"],
+            "detail": _parse_json_safe(last_ret["payload"], {}),
+        } if last_ret else None,
+        "ai_agents": "disabled_not_implemented",
+        "external_anchoring_status": "PENDING_GOVERNANCE_DECISION_HO11",
+    }
+
+
 @app.post("/api/admin/retention/run")
 def admin_run_retention(body: RetentionRunInput, u=Depends(principal)):
     role_check(u, "platform_admin")
     now = utc_now()
-    with connection() as c:
-        count = c.execute(
-            "SELECT COUNT(*) AS n FROM sessions WHERE (revoked_at IS NOT NULL) OR (expires_at <= ?)",
-            (now,),
-        ).fetchone()["n"]
-        referenced_relpaths = {
-            r["storage_relpath"]
-            for r in c.execute("SELECT storage_relpath FROM evidence_attachments").fetchall()
-        }
-        orphan_paths: list[Path] = []
-        base_up = store.UPLOAD_DIR.resolve()
-        if base_up.is_dir():
-            for fp in base_up.rglob("*"):
-                if not fp.is_file() or fp.name.startswith(".probe_"):
-                    continue
-                rel = fp.relative_to(base_up).as_posix()
-                if rel not in referenced_relpaths:
-                    orphan_paths.append(fp)
+    storage = get_storage_backend()
+    with connection(tenant_id=None) as c:
+        tenant_ids = [int(r["id"]) for r in c.execute("SELECT id FROM tenants ORDER BY id ASC").fetchall()]
 
-        deleted = 0
-        deleted_orphans = 0
-        if not body.dry_run:
-            cur = c.execute(
-                "DELETE FROM sessions WHERE (revoked_at IS NOT NULL) OR (expires_at <= ?)",
-                (now,),
+    count = 0
+    referenced_relpaths: set[str] = set()
+    deleted = 0
+    for tid in tenant_ids:
+        with connection(tenant_id=tid) as ct:
+            count += int(
+                ct.execute(
+                    "SELECT COUNT(*) AS n FROM sessions WHERE tenant_id=? AND ((revoked_at IS NOT NULL) OR (expires_at <= ?))",
+                    (tid, now),
+                ).fetchone()["n"]
             )
-            deleted = cur.rowcount
-            for fp in orphan_paths:
-                try:
-                    fp.unlink(missing_ok=True)
+            for r in ct.execute("SELECT storage_relpath FROM evidence_attachments WHERE tenant_id=?", (tid,)).fetchall():
+                referenced_relpaths.add(str(r["storage_relpath"]))
+            if not body.dry_run:
+                cur = ct.execute(
+                    "DELETE FROM sessions WHERE tenant_id=? AND ((revoked_at IS NOT NULL) OR (expires_at <= ?))",
+                    (tid, now),
+                )
+                deleted += int(cur.rowcount or 0)
+
+    try:
+        all_keys = storage.list_keys()
+    except StorageBackendError:
+        raise HTTPException(503, "Storage backend unavailable during retention orphan scan")
+
+    orphan_keys = [k for k in all_keys if k not in referenced_relpaths]
+    deleted_orphans = 0
+    if not body.dry_run:
+        for ok_key in orphan_keys:
+            try:
+                if storage.delete_orphan_object(ok_key):
                     deleted_orphans += 1
-                except OSError:
-                    pass
+            except StorageBackendError:
+                pass
+        with connection(tenant_id=None) as ca:
             log_platform_event(
-                c,
+                ca,
                 u["id"],
                 "platform.retention_run",
-                {"deleted_sessions": deleted, "deleted_orphaned_files": deleted_orphans},
+                {"deleted_sessions": deleted, "deleted_orphaned_files": deleted_orphans, "storage_backend": storage.backend_name},
             )
     return {
         "dry_run": body.dry_run,
         "eligible_expired_sessions": count,
         "deleted_sessions": deleted,
-        "orphaned_upload_files": len(orphan_paths),
+        "orphaned_upload_files": len(orphan_keys),
         "deleted_orphaned_files": deleted_orphans,
+        "storage_backend": storage.backend_name,
     }
 
 
@@ -6502,7 +6660,7 @@ def officer_expiry_sweep(u=Depends(principal)):
             "FROM evidence e "
             "JOIN users us ON us.id=e.user_id AND us.tenant_id=e.tenant_id "
             "WHERE e.tenant_id=? AND e.status='verified' AND e.expires_at IS NOT NULL AND e.expires_at <= ? "
-            "AND us.is_active=1 AND us.erased_at IS NULL "
+            "AND us.is_active=TRUE AND us.erased_at IS NULL "
             "ORDER BY e.user_id ASC, e.id DESC",
             (u["tenant_id"], now),
         ).fetchall()
@@ -6618,7 +6776,7 @@ def my_notifications(u=Depends(principal)):
         elif u["role"] in ("reviewer", "officer", "college_admin"):
             sub_cnt = c.execute(
                 "SELECT COUNT(*) AS n FROM evidence e JOIN users st ON st.id=e.user_id AND st.tenant_id=e.tenant_id "
-                "WHERE e.tenant_id=? AND e.status='submitted' AND st.is_active=1 AND st.erased_at IS NULL",
+                "WHERE e.tenant_id=? AND e.status='submitted' AND st.is_active=TRUE AND st.erased_at IS NULL",
                 (u["tenant_id"],),
             ).fetchone()["n"]
             if sub_cnt:
@@ -6646,7 +6804,7 @@ def my_notifications(u=Depends(principal)):
                 })
             if u["role"] in ("officer", "college_admin"):
                 unver_cnt = c.execute(
-                    "SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND role='student' AND is_active=1 AND erased_at IS NULL AND academic_verified=0",
+                    "SELECT COUNT(*) AS n FROM users WHERE tenant_id=? AND role='student' AND is_active=TRUE AND erased_at IS NULL AND academic_verified=FALSE",
                     (u["tenant_id"],),
                 ).fetchone()["n"]
                 if unver_cnt:
@@ -6661,7 +6819,7 @@ def my_notifications(u=Depends(principal)):
                 exp_soon_cnt = c.execute(
                     "SELECT COUNT(*) AS n FROM evidence e JOIN users st ON st.id=e.user_id AND st.tenant_id=e.tenant_id "
                     "WHERE e.tenant_id=? AND e.status='verified' AND e.expires_at IS NOT NULL AND e.expires_at <= ? "
-                    "AND st.is_active=1 AND st.erased_at IS NULL",
+                    "AND st.is_active=TRUE AND st.erased_at IS NULL",
                     (u["tenant_id"], now),
                 ).fetchone()["n"]
                 if exp_soon_cnt:
@@ -6968,7 +7126,7 @@ def list_coi_declarations(
                 as_dict(r)
                 for r in c.execute(
                     "SELECT id, name, role, branch FROM users "
-                    "WHERE tenant_id=? AND role IN ('reviewer','officer','college_admin') AND is_active=1 AND erased_at IS NULL "
+                    "WHERE tenant_id=? AND role IN ('reviewer','officer','college_admin') AND is_active=TRUE AND erased_at IS NULL "
                     "ORDER BY name ASC",
                     (u["tenant_id"],),
                 ).fetchall()

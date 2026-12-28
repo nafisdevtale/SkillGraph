@@ -11,6 +11,9 @@ _EPHEMERAL_SIGNING_KEY = secrets.token_urlsafe(48)
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
 _VALID_ENVS = {"development", "test", "production"}
+_VALID_DB_BACKENDS = {"sqlite", "postgres"}
+_VALID_RATE_LIMIT_BACKENDS = {"auto", "memory", "postgres"}
+_VALID_STORAGE_BACKENDS = {"local", "s3"}
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -51,6 +54,24 @@ class Settings:
     log_format: str
     expose_docs: bool
     allow_self_registration: bool = False
+    db_backend: str = "sqlite"
+    database_url: str = ""
+    pg_app_role: str = "skillgraph_app"
+    pg_pool_min: int = 1
+    pg_pool_max: int = 10
+    pg_connect_timeout: int = 5
+    pg_statement_timeout_ms: int = 10000
+    rate_limit_backend: str = "auto"
+    rate_limit_max_rows: int = 50000
+    storage_backend: str = "local"
+    s3_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_prefix: str = "skillgraph-private"
+    s3_use_path_style: bool = True
+    s3_presign_ttl_seconds: int = 60
 
     @property
     def is_production(self) -> bool:
@@ -84,6 +105,15 @@ def load_settings() -> Settings:
     log_format = (os.environ.get("SKILLGRAPH_LOG_FORMAT") or "json").strip().lower()
     if log_format not in {"json", "text"}:
         log_format = "json"
+    db_backend = (os.environ.get("SKILLGRAPH_DB_BACKEND") or "sqlite").strip().lower()
+    if db_backend not in _VALID_DB_BACKENDS:
+        raise RuntimeError(f"Invalid SKILLGRAPH_DB_BACKEND {db_backend!r}; expected sqlite or postgres")
+    rate_limit_backend = (os.environ.get("SKILLGRAPH_RATE_LIMIT_BACKEND") or "auto").strip().lower()
+    if rate_limit_backend not in _VALID_RATE_LIMIT_BACKENDS:
+        raise RuntimeError(f"Invalid SKILLGRAPH_RATE_LIMIT_BACKEND {rate_limit_backend!r}; expected auto, memory, or postgres")
+    storage_backend = (os.environ.get("SKILLGRAPH_STORAGE_BACKEND") or "local").strip().lower()
+    if storage_backend not in _VALID_STORAGE_BACKENDS:
+        raise RuntimeError(f"Invalid SKILLGRAPH_STORAGE_BACKEND {storage_backend!r}; expected local or s3")
 
     return Settings(
         env=env,
@@ -102,11 +132,50 @@ def load_settings() -> Settings:
         log_format=log_format,
         expose_docs=_parse_bool(os.environ.get("SKILLGRAPH_EXPOSE_DOCS"), default=not is_prod),
         allow_self_registration=_parse_bool(os.environ.get("SKILLGRAPH_ALLOW_SELF_REGISTRATION"), default=not is_prod),
+        db_backend=db_backend,
+        database_url=(os.environ.get("SKILLGRAPH_DATABASE_URL") or "").strip(),
+        pg_app_role=(os.environ.get("SKILLGRAPH_PG_APP_ROLE") or "skillgraph_app").strip(),
+        pg_pool_min=_parse_int(os.environ.get("SKILLGRAPH_PG_POOL_MIN"), default=1, minimum=1),
+        pg_pool_max=_parse_int(os.environ.get("SKILLGRAPH_PG_POOL_MAX"), default=10, minimum=1),
+        pg_connect_timeout=_parse_int(os.environ.get("SKILLGRAPH_PG_CONNECT_TIMEOUT"), default=5, minimum=1),
+        pg_statement_timeout_ms=_parse_int(os.environ.get("SKILLGRAPH_PG_STATEMENT_TIMEOUT_MS"), default=10000, minimum=500),
+        rate_limit_backend=rate_limit_backend,
+        rate_limit_max_rows=_parse_int(os.environ.get("SKILLGRAPH_RATE_LIMIT_MAX_ROWS"), default=50000, minimum=100),
+        storage_backend=storage_backend,
+        s3_endpoint_url=(os.environ.get("SKILLGRAPH_S3_ENDPOINT_URL") or "").strip().rstrip("/"),
+        s3_bucket=(os.environ.get("SKILLGRAPH_S3_BUCKET") or "").strip(),
+        s3_region=(os.environ.get("SKILLGRAPH_S3_REGION") or "us-east-1").strip(),
+        s3_access_key_id=(os.environ.get("SKILLGRAPH_S3_ACCESS_KEY_ID") or "").strip(),
+        s3_secret_access_key=(os.environ.get("SKILLGRAPH_S3_SECRET_ACCESS_KEY") or "").strip(),
+        s3_prefix=(os.environ.get("SKILLGRAPH_S3_PREFIX") or "skillgraph-private").strip("/"),
+        s3_use_path_style=_parse_bool(os.environ.get("SKILLGRAPH_S3_USE_PATH_STYLE"), default=True),
+        s3_presign_ttl_seconds=_parse_int(os.environ.get("SKILLGRAPH_S3_PRESIGN_TTL_SECONDS"), default=60, minimum=10),
     )
 
 
 def validate_production_config(settings: Settings | None = None) -> Settings:
     cfg = settings or load_settings()
+    if cfg.db_backend == "postgres" and not cfg.database_url:
+        raise RuntimeError("SKILLGRAPH_DATABASE_URL must be configured when SKILLGRAPH_DB_BACKEND=postgres.")
+    if cfg.rate_limit_backend == "postgres" and cfg.db_backend != "postgres":
+        raise RuntimeError("SKILLGRAPH_RATE_LIMIT_BACKEND=postgres requires SKILLGRAPH_DB_BACKEND=postgres.")
+    if cfg.storage_backend == "s3":
+        missing = [
+            name
+            for name, val in (
+                ("SKILLGRAPH_S3_ENDPOINT_URL", cfg.s3_endpoint_url),
+                ("SKILLGRAPH_S3_BUCKET", cfg.s3_bucket),
+                ("SKILLGRAPH_S3_ACCESS_KEY_ID", cfg.s3_access_key_id),
+                ("SKILLGRAPH_S3_SECRET_ACCESS_KEY", cfg.s3_secret_access_key),
+            )
+            if not val
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Fail-closed storage configuration error: missing {', '.join(missing)} for SKILLGRAPH_STORAGE_BACKEND=s3."
+            )
+        if not cfg.s3_endpoint_url.startswith(("https://", "http://")):
+            raise RuntimeError("SKILLGRAPH_S3_ENDPOINT_URL must start with https:// or http://")
     if cfg.is_production:
         if not cfg.signing_key or len(cfg.signing_key) < 32 or "replace-with-" in cfg.signing_key.lower():
             raise RuntimeError(
@@ -128,5 +197,9 @@ def validate_production_config(settings: Settings | None = None) -> Settings:
         if not cfg.cookie_secure:
             raise RuntimeError(
                 "Production startup blocked: SKILLGRAPH_COOKIE_SECURE must be true in production."
+            )
+        if cfg.s3_presign_ttl_seconds > 300:
+            raise RuntimeError(
+                "Production startup blocked: SKILLGRAPH_S3_PRESIGN_TTL_SECONDS must not exceed 300 seconds."
             )
     return cfg

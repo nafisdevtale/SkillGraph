@@ -608,10 +608,112 @@ DROP TRIGGER IF EXISTS trg_offer_audit_no_delete ON offer_outcomes_audit;
 CREATE TRIGGER trg_offer_audit_no_delete BEFORE DELETE ON offer_outcomes_audit
     FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
 
+-- Batch 4: Shared multi-worker rate limit counters (bounded, non-tenant pre-auth & API)
+CREATE TABLE IF NOT EXISTS shared_rate_limit_counters (
+    bucket_key   TEXT PRIMARY KEY,
+    bucket       TEXT NOT NULL,
+    window_start BIGINT NOT NULL,
+    hit_count    INTEGER NOT NULL DEFAULT 1 CHECK (hit_count >= 1),
+    expires_at   BIGINT NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limit_expires
+    ON shared_rate_limit_counters(expires_at);
+
+-- PostgreSQL self-review DB enforcement on mock_reviews matching SQLite trigger parity
+CREATE OR REPLACE FUNCTION skillgraph.reject_mock_self_review()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM skillgraph.mocks m
+        WHERE m.id = NEW.mock_id AND m.tenant_id = NEW.tenant_id AND m.user_id = NEW.reviewer_id
+    ) THEN
+        RAISE EXCEPTION 'SELF_REVIEW_PROHIBITED';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_mock_reviews_no_self ON mock_reviews;
+CREATE TRIGGER trg_mock_reviews_no_self BEFORE INSERT OR UPDATE ON mock_reviews
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_mock_self_review();
+
 -- Tenant helper function (fails closed when app.current_tenant_id is unset)
 CREATE OR REPLACE FUNCTION skillgraph.current_tenant_id()
 RETURNS BIGINT LANGUAGE sql STABLE AS $$
     SELECT NULLIF(current_setting('app.current_tenant_id', true), '')::BIGINT;
+$$;
+
+-- Least-privilege SECURITY DEFINER helpers for pre-auth lookup & global email uniqueness
+CREATE OR REPLACE FUNCTION skillgraph.lookup_user_for_login(p_email TEXT)
+RETURNS TABLE (
+    id                    BIGINT,
+    tenant_id             BIGINT,
+    name                  TEXT,
+    email                 TEXT,
+    password_hash         TEXT,
+    role                  TEXT,
+    branch                TEXT,
+    cgpa                  NUMERIC,
+    backlogs              INTEGER,
+    academic_verified     BOOLEAN,
+    academic_verified_at  TIMESTAMPTZ,
+    github_consent        BOOLEAN,
+    share_with_recruiters BOOLEAN,
+    is_active             BOOLEAN,
+    failed_login_attempts INTEGER,
+    locked_until          TIMESTAMPTZ,
+    erased_at             TIMESTAMPTZ,
+    tenant_status         TEXT
+) LANGUAGE sql STABLE SECURITY DEFINER SET search_path = skillgraph, pg_temp AS $$
+    SELECT u.id, u.tenant_id, u.name, u.email, u.password_hash, u.role, u.branch, u.cgpa, u.backlogs,
+           u.academic_verified, u.academic_verified_at, u.github_consent, u.share_with_recruiters,
+           u.is_active, u.failed_login_attempts, u.locked_until, u.erased_at, t.status AS tenant_status
+    FROM skillgraph.users u
+    JOIN skillgraph.tenants t ON t.id = u.tenant_id
+    WHERE u.email = LOWER(TRIM(p_email))
+    LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION skillgraph.lookup_session_and_user(p_jti TEXT, p_user_id BIGINT)
+RETURNS TABLE (
+    jti                   TEXT,
+    user_id               BIGINT,
+    tenant_id             BIGINT,
+    csrf_token            TEXT,
+    expires_at            TIMESTAMPTZ,
+    revoked_at            TIMESTAMPTZ,
+    name                  TEXT,
+    email                 TEXT,
+    role                  TEXT,
+    branch                TEXT,
+    cgpa                  NUMERIC,
+    backlogs              INTEGER,
+    academic_verified     BOOLEAN,
+    academic_verified_at  TIMESTAMPTZ,
+    github_consent        BOOLEAN,
+    share_with_recruiters BOOLEAN,
+    is_active             BOOLEAN,
+    erased_at             TIMESTAMPTZ,
+    tenant_status         TEXT
+) LANGUAGE sql STABLE SECURITY DEFINER SET search_path = skillgraph, pg_temp AS $$
+    SELECT s.jti, s.user_id, s.tenant_id, s.csrf_token, s.expires_at, s.revoked_at,
+           u.name, u.email, u.role, u.branch, u.cgpa, u.backlogs,
+           u.academic_verified, u.academic_verified_at, u.github_consent, u.share_with_recruiters,
+           u.is_active, u.erased_at, t.status AS tenant_status
+    FROM skillgraph.sessions s
+    JOIN skillgraph.users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id
+    JOIN skillgraph.tenants t ON t.id = u.tenant_id
+    WHERE s.jti = p_jti AND s.user_id = p_user_id
+    LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION skillgraph.check_email_exists(p_email TEXT)
+RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = skillgraph, pg_temp AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM skillgraph.users WHERE email = LOWER(TRIM(p_email))
+    );
 $$;
 
 -- Enable and FORCE Row-Level Security on every tenant-scoped table
@@ -643,11 +745,18 @@ $$;
 
 -- Least-privilege grants to skillgraph_app
 GRANT USAGE ON SCHEMA skillgraph TO skillgraph_app;
+GRANT EXECUTE ON FUNCTION
+    skillgraph.current_tenant_id(),
+    skillgraph.lookup_user_for_login(TEXT),
+    skillgraph.lookup_session_and_user(TEXT, BIGINT),
+    skillgraph.check_email_exists(TEXT)
+TO skillgraph_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
     tenants, users, student_profiles, sessions, claims, evidence, evidence_attachments,
     jobs, applications, placement_schedules, placement_offers, appeals,
     learning_progress, learning_actions, learning_action_evidence,
-    consent_history, mocks, mock_reviews, idempotency_records, reviewer_coi_declarations
+    consent_history, mocks, mock_reviews, idempotency_records, reviewer_coi_declarations,
+    shared_rate_limit_counters
 TO skillgraph_app;
 GRANT SELECT, INSERT ON
     audit_events, platform_audit_events, security_failure_audit, eligibility_decisions,

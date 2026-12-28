@@ -34,26 +34,45 @@ python3 scripts/migrate.py upgrade --backup-dir ./backups
 python3 scripts/migrate.py bootstrap-admin --email admin@example.org --name "Platform Admin"
 ```
 
-## 5. Backup, Verify & Restore (SQLite WAL-safe)
+## 5. Backup, Verify & Restore (SQLite, PostgreSQL 16 & Attachment Storage)
 ```bash
+# SQLite WAL-safe backup / verify / restore
 python3 scripts/backup_restore.py backup --db /data/skillgraph.db --out ./backups
 python3 scripts/backup_restore.py verify --backup ./backups/<file>.db
 python3 scripts/backup_restore.py restore --backup ./backups/<file>.db --target /data/skillgraph.db --overwrite
+
+# Coordinated SQLite + attachment manifest bundle backup
+python3 scripts/backup_restore.py bundle-backup --db /data/skillgraph.db --uploads /data/uploads --out ./backups
+
+# PostgreSQL 16 logical snapshot & disposable restore verification (measures RTO elapsed_ms)
+python3 scripts/backup_restore.py pg-backup --dsn "$SKILLGRAPH_DATABASE_URL" --out ./pg_backups
+python3 scripts/backup_restore.py pg-restore-verify --backup ./pg_backups/<file>.json --target-dsn "$TEST_PG_DSN"
+
+# Reversible Local <-> S3-compatible private attachment migration
+python3 scripts/migrate_storage.py copy-to-s3
+python3 scripts/migrate_storage.py sync-to-local --target-dir ./uploads_restored
 ```
 
-## 6. Health & Readiness Checks
-- Liveness: `GET /api/health` → `200` (`{"status": "ok", "ai_model_in_use": false, "agents_implemented": false}`)
-- Readiness: `GET /api/health/ready` → `200` when DB `SELECT 1`, migrations, and upload storage are healthy; `503` otherwise.
+## 6. Health, Readiness & Operational Status
+- Liveness: `GET /api/health` and `GET /api/health/live` → `200` (`{"status": "ok", "ai_model_in_use": false, "agents_implemented": false}`)
+- Readiness: `GET /api/health/ready` → `200` when active DB backend (`sqlite` or `postgres` with `NOBYPASSRLS` + `FORCE ROW LEVEL SECURITY` active), migrations (`001`–`010`), storage backend (`local` or `s3`), and rate-limiter checks pass; `503` otherwise.
+- Operational overview (`platform_admin` only): `GET /api/admin/ops/status` → reports schema version, DB/pool/RLS status, storage backend health, rate-limiter backend metrics, last retention run, 24h security failure count, and programme locks.
 
 ## 7. Rollback Procedure
 1. Stop the API process/container.
-2. Preserve the current DB and logs for incident review.
-3. Restore the pre-deployment backup using `scripts/backup_restore.py restore`.
+2. Preserve the current DB, storage objects, and logs for incident review.
+3. Restore the pre-deployment backup using `scripts/backup_restore.py restore` (or PostgreSQL snapshot / PITR).
 4. Redeploy the previous known-good container/commit.
 5. Verify `/api/health/ready` and `GET /api/audit/verify` before re-opening traffic.
 
-## 8. PostgreSQL Cutover & Release Candidate Verification (External Stage)
-`db/postgres/001_schema_rls.sql` provides the equivalent PostgreSQL schema (**target: PostgreSQL 16 / `postgres:16-alpine`, compatible with PostgreSQL 15+**) with composite tenant-scoped foreign keys, `ENABLE/FORCE ROW LEVEL SECURITY`, non-superuser `skillgraph_app` role (`NOBYPASSRLS`), and append-only audit triggers. It has been live-tested against ephemeral `PostgreSQL 16.16` via `scripts/verify_postgres_rls.sql`; production application runtime remains SQLite until a PostgreSQL driver adapter is cut over and authorized.
+## 8. PostgreSQL 16 Runtime & Release Candidate Verification
+`db/postgres/001_schema_rls.sql` provides the PostgreSQL 16 schema (**target: PostgreSQL 16 / `postgres:16-alpine`, compatible with PostgreSQL 15+**) with composite tenant-scoped foreign keys, `ENABLE/FORCE ROW LEVEL SECURITY`, non-superuser `skillgraph_app` role (`NOBYPASSRLS`), `SECURITY DEFINER` pre-auth lookup functions, `shared_rate_limit_counters`, and append-only audit triggers.
+`app/store.py`, `app/security.py`, and `app/storage.py` now provide dual-backend runtime adapters selectable via:
+- `SKILLGRAPH_DB_BACKEND=postgres` (`SKILLGRAPH_DATABASE_URL`, automatic pool `DISCARD ALL` reset + transaction-scoped `SET LOCAL ROLE skillgraph_app` and `set_config('app.current_tenant_id', ..., true)`)
+- `SKILLGRAPH_RATE_LIMIT_BACKEND=postgres` (atomic DB-backed shared rate limiting with fail-safe local emergency auth throttle on DB outage)
+- `SKILLGRAPH_STORAGE_BACKEND=s3` (pure-`httpx` AWS SigV4 private object storage, zero extra cloud SDKs, fail-closed prod validation)
+
+Local SQLite remains the zero-cost default for single-node development and synthetic RC. Multi-instance PostgreSQL + S3 runtime has been verified against live `PostgreSQL 16` + local SigV4 HTTP object server (`tests/test_milestone12_infrastructure_and_recovery.py`) and `scripts/verify_postgres_rls.sql` (`SKILLGRAPH_PG_RLS_VERIFY_OK`); institutional pilot and public production remain `NO-GO` pending external legal, security, hosting/monitoring, and governance sign-offs.
 
 Before any release or pilot cutover, run:
 ```bash

@@ -347,7 +347,7 @@
       "status": "BLOCKED",
       "executed_at": null,
       "command_or_workflow": "Production hosting architecture & staging disaster-recovery drill",
-      "result": "SQLite single-writer/in-memory rate limiter unsuitable for multi-worker horizontal scaling without PG driver + shared store cutover.",
+      "result": "PostgreSQL 16 pooled runtime, shared PG rate limiter, private SigV4 S3 storage, /api/health/live|ready, /api/admin/ops/status & pg-restore-verify implemented & locally verified (Batch 4); target institutional/production hosting, alerting & full DR staging verification remain BLOCKED.",
       "evidence_location": "docs/FINAL_PRODUCTION_READINESS_REGISTER.md",
       "independently_reviewed": false,
       "blocks_scopes": {

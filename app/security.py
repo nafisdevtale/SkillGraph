@@ -228,20 +228,34 @@ def validate_upload(filename: str, content_type: str, data: bytes, max_bytes: in
     }
 
 
-class RateLimiter:
-    """Thread-safe in-memory sliding-window rate limiter."""
+class InMemoryRateLimiter:
+    """Thread-safe bounded in-memory sliding-window rate limiter (single-worker dev/fallback)."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_buckets: int = 20_000) -> None:
         self._lock = threading.Lock()
         self._buckets: dict[tuple[str, str], deque[float]] = {}
+        self._max_buckets = max_buckets
+
+    @staticmethod
+    def _norm_key(bucket: str, key: str) -> tuple[str, str]:
+        digest = hashlib.sha256(f"{bucket}:{key}".encode("utf-8")).hexdigest()[:32]
+        return (bucket[:24], digest)
 
     def allow(self, bucket: str, key: str, limit: int, window_seconds: int = 60) -> tuple[bool, int]:
         now = time.monotonic()
         cutoff = now - window_seconds
-        bkey = (bucket, key)
+        bkey = self._norm_key(bucket, key)
         with self._lock:
             dq = self._buckets.get(bkey)
             if dq is None:
+                if len(self._buckets) >= self._max_buckets:
+                    # Evict stale buckets before enforcing hard cap
+                    stale = [k for k, v in self._buckets.items() if not v or v[-1] <= cutoff]
+                    for k in stale[: max(1, len(stale))]:
+                        del self._buckets[k]
+                    if len(self._buckets) >= self._max_buckets:
+                        oldest_key = next(iter(self._buckets))
+                        del self._buckets[oldest_key]
                 dq = deque()
                 self._buckets[bkey] = dq
             while dq and dq[0] <= cutoff:
@@ -255,6 +269,142 @@ class RateLimiter:
     def reset(self) -> None:
         with self._lock:
             self._buckets.clear()
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {"backend": "memory", "status": "ok", "active_buckets": len(self._buckets)}
+
+
+class PostgresRateLimiter:
+    """Atomic shared multi-worker rate limiter backed by PostgreSQL with fail-safe auth protection."""
+
+    def __init__(self, cleanup_interval: int = 50) -> None:
+        self._lock = threading.Lock()
+        self._calls = 0
+        self._cleanup_interval = max(1, cleanup_interval)
+        self._degraded = False
+        self._last_error: str | None = None
+        self._fallback = InMemoryRateLimiter(max_buckets=10_000)
+
+    def allow(self, bucket: str, key: str, limit: int, window_seconds: int = 60) -> tuple[bool, int]:
+        from . import store
+        from .config import load_settings
+
+        cfg = load_settings()
+        win = max(1, int(window_seconds))
+        now_s = int(time.time())
+        window_start = now_s - (now_s % win)
+        expires_at = window_start + win
+        retry_after = max(1, expires_at - now_s)
+        key_digest = hashlib.sha256(f"{bucket}:{key}".encode("utf-8")).hexdigest()[:32]
+        bucket_key = f"{bucket[:24]}:{window_start}:{key_digest}"
+
+        with self._lock:
+            self._calls += 1
+            should_prune = (self._calls % self._cleanup_interval) == 0
+
+        try:
+            with store.connection() as c:
+                row = c.execute(
+                    "INSERT INTO shared_rate_limit_counters(bucket_key, bucket, window_start, hit_count, expires_at, updated_at) "
+                    "VALUES (?, ?, ?, 1, ?, ?) "
+                    "ON CONFLICT (bucket_key) DO UPDATE "
+                    "SET hit_count = shared_rate_limit_counters.hit_count + 1, updated_at = ? "
+                    "RETURNING hit_count",
+                    (bucket_key, bucket[:24], window_start, expires_at, store.utc_now(), store.utc_now()),
+                ).fetchone()
+                hits = int(row["hit_count"]) if row else 1
+                if should_prune:
+                    self._prune_locked(c, now_s, cfg.rate_limit_max_rows)
+            self._degraded = False
+            self._last_error = None
+            if hits > limit:
+                return False, retry_after
+            return True, 0
+        except Exception as exc:
+            self._degraded = True
+            self._last_error = type(exc).__name__
+            log_structured(
+                "warning",
+                "rate_limiter.shared_backend_degraded",
+                bucket=bucket,
+                error_type=self._last_error,
+            )
+            # Fail safely: tighten fallback cap per worker so critical auth/upload limits never drop open
+            emergency_limit = max(1, min(limit, max(2, limit // 2)))
+            return self._fallback.allow(f"fallback:{bucket}", key, emergency_limit, window_seconds=win)
+
+    def _prune_locked(self, c: Any, now_s: int, max_rows: int) -> None:
+        c.execute("DELETE FROM shared_rate_limit_counters WHERE expires_at < ?", (now_s,))
+        total = int(c.execute("SELECT COUNT(*) AS n FROM shared_rate_limit_counters").fetchone()["n"])
+        if total > max_rows:
+            excess = total - max_rows
+            c.execute(
+                "DELETE FROM shared_rate_limit_counters WHERE bucket_key IN ("
+                "SELECT bucket_key FROM shared_rate_limit_counters ORDER BY expires_at ASC LIMIT ?"
+                ")",
+                (excess,),
+            )
+
+    def cleanup_expired(self) -> int:
+        from . import store
+        from .config import load_settings
+
+        cfg = load_settings()
+        now_s = int(time.time())
+        with store.connection() as c:
+            cur = c.execute("DELETE FROM shared_rate_limit_counters WHERE expires_at < ?", (now_s,))
+            deleted = int(cur.rowcount or 0)
+            self._prune_locked(c, now_s, cfg.rate_limit_max_rows)
+        return deleted
+
+    def reset(self) -> None:
+        from . import store
+        from .config import load_settings
+
+        self._fallback.reset()
+        self._degraded = False
+        self._last_error = None
+        if load_settings().db_backend == "postgres":
+            try:
+                with store.connection() as c:
+                    c.execute("DELETE FROM shared_rate_limit_counters")
+            except Exception:
+                pass
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "backend": "postgres",
+            "status": "degraded" if self._degraded else "ok",
+            "last_error": self._last_error,
+        }
+
+
+class RateLimiter:
+    """Selecting facade routing between shared PostgreSQL limiter and bounded in-memory limiter."""
+
+    def __init__(self) -> None:
+        self._mem = InMemoryRateLimiter()
+        self._pg = PostgresRateLimiter()
+
+    def _active(self):
+        from .config import load_settings
+
+        cfg = load_settings()
+        mode = cfg.rate_limit_backend
+        if mode == "postgres" or (mode == "auto" and cfg.db_backend == "postgres"):
+            return self._pg
+        return self._mem
+
+    def allow(self, bucket: str, key: str, limit: int, window_seconds: int = 60) -> tuple[bool, int]:
+        return self._active().allow(bucket, key, limit, window_seconds=window_seconds)
+
+    def reset(self) -> None:
+        self._mem.reset()
+        self._pg.reset()
+
+    def status(self) -> dict[str, Any]:
+        return self._active().status()
 
 
 rate_limiter = RateLimiter()
