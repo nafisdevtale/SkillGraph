@@ -1,6 +1,6 @@
 # SkillGraph — Requirement to Implementation Traceability Matrix
 
-- **Baseline:** `344d24e7f1e94a9009d5c82aa785f34b91f94acb` (published `HEAD`) + local uncommitted Batch 1–4 implementation (`app/`, `web/`, `db/postgres/001_schema_rls.sql`, `scripts/`, `tests/test_milestone10..12*.py`) — verified via `100/100` full pytest suite (including live Docker PostgreSQL 16 runtime, multi-worker atomic rate limiting, SigV4 S3 object storage & reversible migration, and PG restore RTO drill), SBOM `25` components, and `SKILLGRAPH_PG_RLS_VERIFY_OK`
+- **Baseline:** `885d45a759f44e42e4c76e1d1ac80e5eab4934` (`main...origin/main`) + local Batch 5 security, reliability, MinIO, recovery & CI hardening (`app/`, `db/postgres/001_schema_rls.sql`, `scripts/`, `.github/workflows/ci.yml`, `tests/test_milestone10..13*.py`) — verified via `108/108` full pytest suite (live Docker PostgreSQL 16 + live Chainguard MinIO), `pip-audit` (`0` vulnerabilities), SBOM `25` components, and `SKILLGRAPH_PG_RLS_VERIFY_OK`
 - **Legend:** `Implemented` (working code + tests) · `Partially Implemented` (working core with documented limitation) · `Specification-Only` (DDL/design written, not wired into live app runtime) · `Deferred` (explicitly disabled/locked)
 
 | # | Requirement / Workflow | Implementation Status | Code / Component | Schema / Migration | Automated Test Coverage | Verification Evidence | Known Limitation | Release Scopes Affected |

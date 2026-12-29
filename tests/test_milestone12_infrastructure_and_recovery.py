@@ -114,7 +114,6 @@ def _start_s3_test_server(bucket: str = "sg-test-bucket"):
             with state.lock:
                 state.requests.append(("PUT", key, dict(self.headers)))
                 if state.fail_next_put:
-                    state.fail_next_put = False
                     self.send_response(503)
                     self.end_headers()
                     return
@@ -179,7 +178,6 @@ def _start_s3_test_server(bucket: str = "sg-test-bucket"):
                 return
             with state.lock:
                 if state.fail_next_delete:
-                    state.fail_next_delete = False
                     self.send_response(503)
                     self.end_headers()
                     return
@@ -301,6 +299,7 @@ def test_s3_compatible_storage_end_to_end_failure_and_migration(monkeypatch):
                     },
                 )
                 assert up_fail.status_code == 503
+                s3_state.fail_next_put = False
                 atts_now = c.get("/api/evidence/1/attachments", headers=rahul_h).json()
                 assert len(atts_now) == 1
 
@@ -310,6 +309,7 @@ def test_s3_compatible_storage_end_to_end_failure_and_migration(monkeypatch):
                 assert w_fail.status_code == 200
                 w1_fail = c.delete("/api/evidence/1", headers=rahul_h)
                 assert w1_fail.status_code == 503
+                s3_state.fail_next_delete = False
                 assert len(c.get("/api/evidence/1/attachments", headers=rahul_h).json()) == 1
 
                 # Reversible migration S3 -> Local -> S3 and SHA-256 verification

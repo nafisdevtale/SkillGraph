@@ -10,11 +10,15 @@ import re
 import secrets
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+
+class RateLimiterOutageError(RuntimeError):
+    """Raised when fail-closed shared rate limiting cannot contact its backing store."""
 
 PBKDF2_ALGO = "pbkdf2_sha256"
 PBKDF2_ITERATIONS = 600_000
@@ -229,11 +233,11 @@ def validate_upload(filename: str, content_type: str, data: bytes, max_bytes: in
 
 
 class InMemoryRateLimiter:
-    """Thread-safe bounded in-memory sliding-window rate limiter (single-worker dev/fallback)."""
+    """Thread-safe bounded LRU in-memory sliding-window rate limiter (single-worker dev/emergency fallback)."""
 
     def __init__(self, max_buckets: int = 20_000) -> None:
         self._lock = threading.Lock()
-        self._buckets: dict[tuple[str, str], deque[float]] = {}
+        self._buckets: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
         self._max_buckets = max_buckets
 
     @staticmethod
@@ -249,15 +253,16 @@ class InMemoryRateLimiter:
             dq = self._buckets.get(bkey)
             if dq is None:
                 if len(self._buckets) >= self._max_buckets:
-                    # Evict stale buckets before enforcing hard cap
+                    # Evict expired entries first, then least-recently-used buckets
                     stale = [k for k, v in self._buckets.items() if not v or v[-1] <= cutoff]
-                    for k in stale[: max(1, len(stale))]:
+                    for k in stale:
                         del self._buckets[k]
-                    if len(self._buckets) >= self._max_buckets:
-                        oldest_key = next(iter(self._buckets))
-                        del self._buckets[oldest_key]
+                    while len(self._buckets) >= self._max_buckets:
+                        self._buckets.popitem(last=False)
                 dq = deque()
                 self._buckets[bkey] = dq
+            else:
+                self._buckets.move_to_end(bkey, last=True)
             while dq and dq[0] <= cutoff:
                 dq.popleft()
             if len(dq) >= limit:
@@ -272,11 +277,19 @@ class InMemoryRateLimiter:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            return {"backend": "memory", "status": "ok", "active_buckets": len(self._buckets)}
+            return {
+                "backend": "memory",
+                "status": "ok",
+                "shared_enforcement_active": False,
+                "mode": "single_worker_memory",
+                "active_buckets": len(self._buckets),
+            }
 
 
 class PostgresRateLimiter:
-    """Atomic shared multi-worker rate limiter backed by PostgreSQL with fail-safe auth protection."""
+    """Atomic shared multi-worker rate limiter backed by PostgreSQL with explicit outage policy."""
+
+    SENSITIVE_FAIL_CLOSED_BUCKETS = frozenset({"sensitive"})
 
     def __init__(self, cleanup_interval: int = 50) -> None:
         self._lock = threading.Lock()
@@ -329,16 +342,23 @@ class PostgresRateLimiter:
                 "rate_limiter.shared_backend_degraded",
                 bucket=bucket,
                 error_type=self._last_error,
+                fail_closed=(bucket in self.SENSITIVE_FAIL_CLOSED_BUCKETS),
             )
-            # Fail safely: tighten fallback cap per worker so critical auth/upload limits never drop open
-            emergency_limit = max(1, min(limit, max(2, limit // 2)))
+            if bucket in self.SENSITIVE_FAIL_CLOSED_BUCKETS:
+                raise RateLimiterOutageError(
+                    "Shared rate-limit enforcement unavailable for sensitive operations"
+                ) from exc
+            # Per-worker emergency local cap: scale down by expected worker count so
+            # cluster-wide request volume does not silently multiply under DB outage.
+            divisor = max(2, int(cfg.rate_limit_expected_workers))
+            emergency_limit = max(1, limit // divisor)
             return self._fallback.allow(f"fallback:{bucket}", key, emergency_limit, window_seconds=win)
 
     def _prune_locked(self, c: Any, now_s: int, max_rows: int) -> None:
         c.execute("DELETE FROM shared_rate_limit_counters WHERE expires_at < ?", (now_s,))
         total = int(c.execute("SELECT COUNT(*) AS n FROM shared_rate_limit_counters").fetchone()["n"])
         if total > max_rows:
-            excess = total - max_rows
+            excess = min(2000, total - max_rows)
             c.execute(
                 "DELETE FROM shared_rate_limit_counters WHERE bucket_key IN ("
                 "SELECT bucket_key FROM shared_rate_limit_counters ORDER BY expires_at ASC LIMIT ?"
@@ -376,6 +396,12 @@ class PostgresRateLimiter:
         return {
             "backend": "postgres",
             "status": "degraded" if self._degraded else "ok",
+            "shared_enforcement_active": not self._degraded,
+            "mode": (
+                "degraded_per_worker_emergency_local_throttle"
+                if self._degraded
+                else "shared_atomic_postgres"
+            ),
             "last_error": self._last_error,
         }
 

@@ -1431,11 +1431,18 @@ def apply_migrations(c: sqlite3.Connection) -> list[str]:
     for version, name, fn in MIGRATIONS:
         if version in applied:
             continue
-        fn(c)
-        c.execute(
-            "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
-            (version, name, _checksum(name), _utc_now()),
-        )
-        c.commit()
-        ran.append(name)
+        try:
+            fn(c)
+            c.execute(
+                "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
+                (version, name, _checksum(name), _utc_now()),
+            )
+            c.commit()
+            ran.append(name)
+        except Exception:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            raise
     return ran

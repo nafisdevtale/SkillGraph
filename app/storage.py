@@ -6,6 +6,7 @@ import hmac
 import os
 import re
 import secrets
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -209,13 +210,16 @@ class LocalFilesystemStorage:
 
     def health_check(self) -> dict[str, Any]:
         base = self.base_dir
-        base.mkdir(parents=True, exist_ok=True)
-        probe = base / f".probe_{secrets.token_hex(6)}"
-        probe.write_bytes(b"ok")
-        data = probe.read_bytes()
-        probe.unlink(missing_ok=True)
-        if data != b"ok":
-            raise StorageBackendError("Local storage probe readback mismatch")
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(base, 0o700)
+            except OSError:
+                pass
+        except OSError as exc:
+            raise StorageBackendError(f"Local storage directory unavailable: {type(exc).__name__}") from exc
+        if not base.is_dir() or not os.access(base, os.R_OK | os.W_OK | os.X_OK):
+            raise StorageBackendError("Local storage directory lacks read/write access")
         return {"backend": self.backend_name, "status": "ok"}
 
 
@@ -224,6 +228,16 @@ def _sigv4_key(secret_key: str, date_stamp: str, region: str, service: str) -> b
     k_region = hmac.new(k_date, region.encode("utf-8"), hashlib.sha256).digest()
     k_service = hmac.new(k_region, service.encode("utf-8"), hashlib.sha256).digest()
     return hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
+
+
+def _normalize_url_host(parsed) -> str:
+    hostname = (parsed.hostname or "").lower()
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+    port = parsed.port
+    if port is None or (parsed.scheme == "http" and port == 80) or (parsed.scheme == "https" and port == 443):
+        return hostname
+    return f"{hostname}:{port}"
 
 
 class S3CompatibleStorage:
@@ -242,16 +256,31 @@ class S3CompatibleStorage:
         prefix: str = "skillgraph-private",
         use_path_style: bool = True,
         timeout_seconds: float = 10.0,
+        public_endpoint_url: str = "",
+        send_acl_header: bool = True,
+        max_retries: int = 3,
     ) -> None:
         if not endpoint_url or not bucket or not access_key_id or not secret_access_key:
             raise StorageError("S3 backend requires non-empty endpoint_url, bucket, access_key_id, and secret_access_key")
         parsed = urlparse(endpoint_url.rstrip("/"))
         if parsed.scheme not in {"https", "http"} or not parsed.netloc:
             raise StorageError("Invalid S3 endpoint URL")
+        if parsed.username or parsed.password:
+            raise StorageError("S3 endpoint URL must not embed credentials")
         self._endpoint = endpoint_url.rstrip("/")
         self._scheme = parsed.scheme
-        self._netloc = parsed.netloc
+        self._netloc = _normalize_url_host(parsed)
         self._base_path = parsed.path.rstrip("/")
+        self._pub_scheme = self._scheme
+        self._pub_netloc = self._netloc
+        self._pub_base_path = self._base_path
+        if public_endpoint_url:
+            pub_parsed = urlparse(public_endpoint_url.rstrip("/"))
+            if pub_parsed.scheme not in {"https", "http"} or not pub_parsed.netloc or pub_parsed.username or pub_parsed.password:
+                raise StorageError("Invalid S3 public endpoint URL")
+            self._pub_scheme = pub_parsed.scheme
+            self._pub_netloc = _normalize_url_host(pub_parsed)
+            self._pub_base_path = pub_parsed.path.rstrip("/")
         self._bucket = bucket
         self._region = region or "us-east-1"
         self._access_key = access_key_id
@@ -259,6 +288,8 @@ class S3CompatibleStorage:
         self._prefix = prefix.strip("/")
         self._use_path_style = use_path_style
         self._timeout = timeout_seconds
+        self._send_acl_header = send_acl_header
+        self._max_retries = max(1, int(max_retries))
 
     def _full_object_key(self, rel_key: str) -> str:
         cleaned = validate_object_key(rel_key)
@@ -271,17 +302,20 @@ class S3CompatibleStorage:
                 return full_key[len(pref):]
         return full_key
 
-    def _build_url_parts(self, full_key: str | None = None) -> tuple[str, str, str]:
+    def _build_url_parts(self, full_key: str | None = None, *, use_public: bool = False) -> tuple[str, str, str]:
+        scheme = self._pub_scheme if use_public else self._scheme
+        netloc = self._pub_netloc if use_public else self._netloc
+        base_path = self._pub_base_path if use_public else self._base_path
         if self._use_path_style:
-            host = self._netloc
+            host = netloc
             if full_key:
-                uri_path = f"{self._base_path}/{quote(self._bucket, safe='')}/{quote(full_key, safe='/')}"
+                uri_path = f"{base_path}/{quote(self._bucket, safe='~')}/{quote(full_key, safe='/~')}"
             else:
-                uri_path = f"{self._base_path}/{quote(self._bucket, safe='')}"
+                uri_path = f"{base_path}/{quote(self._bucket, safe='~')}"
         else:
-            host = f"{self._bucket}.{self._netloc}"
-            uri_path = f"{self._base_path}/{quote(full_key, safe='/')}" if full_key else (self._base_path or "/")
-        return host, uri_path, f"{self._scheme}://{host}{uri_path}"
+            host = f"{self._bucket}.{netloc}"
+            uri_path = f"{base_path}/{quote(full_key, safe='/~')}" if full_key else (base_path or "/")
+        return host, uri_path, f"{scheme}://{host}{uri_path}"
 
     def _signed_headers(
         self,
@@ -310,7 +344,7 @@ class S3CompatibleStorage:
         }
         if extra_headers:
             for k, v in extra_headers.items():
-                hdrs[k.lower()] = str(v).strip()
+                hdrs[k.lower()] = re.sub(r"\s+", " ", str(v).strip())
 
         signed_keys = sorted(hdrs.keys())
         canonical_headers = "".join(f"{k}:{hdrs[k]}\n" for k in signed_keys)
@@ -343,20 +377,32 @@ class S3CompatibleStorage:
         extra_headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         host, uri_path, base_url = self._build_url_parts(full_key)
-        headers, canonical_qs = self._signed_headers(
-            method,
-            host=host,
-            uri_path=uri_path,
-            query_params=query_params,
-            payload=payload,
-            extra_headers=extra_headers,
-        )
-        target_url = f"{base_url}?{canonical_qs}" if canonical_qs else base_url
-        try:
-            with httpx.Client(timeout=self._timeout) as client:
-                return client.request(method, target_url, headers=headers, content=payload if payload else None)
-        except httpx.HTTPError as exc:
-            raise StorageBackendError(f"S3 transport error: {type(exc).__name__}") from exc
+        last_exc: Exception | None = None
+        last_resp: httpx.Response | None = None
+        for attempt in range(self._max_retries):
+            headers, canonical_qs = self._signed_headers(
+                method,
+                host=host,
+                uri_path=uri_path,
+                query_params=query_params,
+                payload=payload,
+                extra_headers=extra_headers,
+            )
+            target_url = f"{base_url}?{canonical_qs}" if canonical_qs else base_url
+            try:
+                with httpx.Client(timeout=self._timeout, follow_redirects=False) as client:
+                    resp = client.request(method, target_url, headers=headers, content=payload if payload else None)
+                if resp.status_code not in (429, 500, 502, 503, 504) or attempt == self._max_retries - 1:
+                    return resp
+                last_resp = resp
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt == self._max_retries - 1:
+                    raise StorageBackendError(f"S3 transport error: {type(exc).__name__}") from exc
+            time.sleep(min(0.5, 0.05 * (2 ** attempt)))
+        if last_resp is not None:
+            return last_resp
+        raise StorageBackendError(f"S3 transport error: {type(last_exc).__name__ if last_exc else 'Unknown'}")
 
     def put_object(
         self,
@@ -369,10 +415,9 @@ class S3CompatibleStorage:
     ) -> StoredObjectMeta:
         cleaned = assert_tenant_key_ownership(key, tenant_id)
         full_key = self._full_object_key(cleaned)
-        extra = {
-            "content-type": content_type,
-            "x-amz-acl": "private",
-        }
+        extra = {"content-type": content_type}
+        if self._send_acl_header:
+            extra["x-amz-acl"] = "private"
         if metadata:
             for mk, mv in metadata.items():
                 safe_k = re.sub(r"[^a-z0-9_-]", "", mk.lower())
@@ -397,6 +442,9 @@ class S3CompatibleStorage:
             raise StorageNotFoundError("Private object not found in S3 storage")
         if resp.status_code != 200:
             raise StorageBackendError(f"S3 GET failed with status {resp.status_code}")
+        clen = resp.headers.get("content-length")
+        if clen and clen.isdigit() and len(resp.content) != int(clen):
+            raise StorageBackendError("S3 response truncated relative to Content-Length")
         return resp.content
 
     def head_object(self, key: str, *, tenant_id: int) -> dict[str, Any] | None:
@@ -411,6 +459,8 @@ class S3CompatibleStorage:
         return {
             "key": cleaned,
             "size_bytes": int(clen) if clen and clen.isdigit() else None,
+            "content_type": resp.headers.get("content-type"),
+            "meta_sha256": resp.headers.get("x-amz-meta-sha256"),
             "backend": self.backend_name,
         }
 
@@ -432,7 +482,8 @@ class S3CompatibleStorage:
 
     def list_keys(self, prefix: str = "") -> list[str]:
         clean_sub = prefix.strip("/")
-        effective_prefix = f"{self._prefix}/{clean_sub}".strip("/") if self._prefix else clean_sub
+        base_pref = f"{self._prefix}/" if self._prefix else ""
+        effective_prefix = f"{base_pref}{clean_sub}"
         keys: list[str] = []
         token: str | None = None
         while True:
@@ -465,7 +516,7 @@ class S3CompatibleStorage:
         cleaned = assert_tenant_key_ownership(key, tenant_id)
         ttl = max(10, min(int(ttl_seconds), 300))
         full_key = self._full_object_key(cleaned)
-        host, uri_path, base_url = self._build_url_parts(full_key)
+        host, uri_path, base_url = self._build_url_parts(full_key, use_public=bool(self._pub_netloc))
         now = datetime.now(timezone.utc)
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
@@ -480,7 +531,8 @@ class S3CompatibleStorage:
         if filename:
             safe_fn = filename.replace('"', "").replace("\r", "").replace("\n", "")
             qp["response-content-disposition"] = f'attachment; filename="{safe_fn}"'
-        canonical_qs = "&".join(f"{quote(k, safe='~')}={quote(v, safe='~')}" for k, v in sorted(qp.items()))
+        encoded_pairs = sorted((quote(k, safe="~"), quote(v, safe="~")) for k, v in qp.items())
+        canonical_qs = "&".join(f"{ek}={ev}" for ek, ev in encoded_pairs)
         canonical_req = "\n".join(["GET", uri_path, canonical_qs, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD"])
         string_to_sign = "\n".join([
             "AWS4-HMAC-SHA256",
@@ -511,5 +563,8 @@ def get_storage_backend(settings: Settings | None = None) -> ObjectStorageBacken
             secret_access_key=cfg.s3_secret_access_key,
             prefix=cfg.s3_prefix,
             use_path_style=cfg.s3_use_path_style,
+            public_endpoint_url=cfg.s3_public_endpoint_url,
+            send_acl_header=cfg.s3_send_acl_header,
+            max_retries=cfg.s3_max_retries,
         )
     return LocalFilesystemStorage()

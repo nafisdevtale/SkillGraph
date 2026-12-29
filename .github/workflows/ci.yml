@@ -24,10 +24,16 @@ jobs:
         run: python -m pip install --no-cache-dir -r requirements.lock
       - name: Syntax check frontend JS
         run: node --check web/app.js
-      - name: Verify SQLite migration & integrity on disposable copy
+      - name: Verify SQLite migration, backup/recovery consistency & integrity on disposable copy
         run: |
-          python scripts/migrate.py upgrade
-          python scripts/migrate.py status
+          TMP_CI_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_CI_DIR"' EXIT
+          SKILLGRAPH_DB="$TMP_CI_DIR/ci.db" python scripts/migrate.py upgrade --backup-dir "$TMP_CI_DIR/backups"
+          SKILLGRAPH_DB="$TMP_CI_DIR/ci.db" python scripts/migrate.py status
+          SKILLGRAPH_DB="$TMP_CI_DIR/ci.db" SKILLGRAPH_UPLOAD_DIR="$TMP_CI_DIR/uploads" python scripts/backup_restore.py bundle-backup --db "$TMP_CI_DIR/ci.db" --out "$TMP_CI_DIR/bundles"
+          BUNDLE_PATH="$(find "$TMP_CI_DIR/bundles" -maxdepth 1 -type d -name 'bundle-*' | head -n 1)"
+          python scripts/backup_restore.py bundle-verify --bundle "$BUNDLE_PATH"
+          python scripts/backup_restore.py bundle-restore-verify --bundle "$BUNDLE_PATH" --target-dir "$TMP_CI_DIR/restored"
       - name: Run full pytest suite
         run: python -m pytest tests -v
       - name: Verify SBOM and lockfile parity
@@ -73,8 +79,12 @@ jobs:
           - 127.0.0.1:5432:5432
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install postgresql-client
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.14"
+      - name: Install pinned Python dependencies & postgresql-client
         run: |
+          python -m pip install --no-cache-dir -r requirements.lock
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-client
       - name: Apply PostgreSQL DDL and execute synthetic RLS harness
@@ -83,6 +93,32 @@ jobs:
         run: |
           psql -h 127.0.0.1 -U postgres -d skillgraph_rls_verify -v ON_ERROR_STOP=1 -f db/postgres/001_schema_rls.sql
           psql -h 127.0.0.1 -U postgres -d skillgraph_rls_verify -v ON_ERROR_STOP=1 -f scripts/verify_postgres_rls.sql
+          psql -h 127.0.0.1 -U postgres -d skillgraph_rls_verify -v ON_ERROR_STOP=1 -c "DROP SCHEMA IF EXISTS skillgraph CASCADE;"
+      - name: Run full pytest suite with live PostgreSQL 16 runtime, pool, rate-limiter & recovery tests
+        env:
+          SKILLGRAPH_TEST_PG_DSN: postgresql://postgres:ci_synthetic_postgres_password@127.0.0.1:5432/skillgraph_rls_verify
+          SKILLGRAPH_REQUIRE_LIVE_PG: "1"
+        run: python -m pytest tests -v --tb=short
+
+  minio-s3-integration:
+    name: Real MinIO S3 SigV4 interoperability & storage migration
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.14"
+      - name: Install pinned dependencies
+        run: python -m pip install --no-cache-dir -r requirements.lock
+      - name: Run real Chainguard MinIO SigV4 & presigned interoperability tests
+        run: |
+          CID=$(docker run -d --rm -p 127.0.0.1:9000:9000 -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin123 cgr.dev/chainguard/minio:latest server /data --address :9000)
+          trap "docker rm -f $CID >/dev/null 2>&1 || true" EXIT
+          for i in $(seq 1 30); do
+            python -c "import httpx; r=httpx.get('http://127.0.0.1:9000/minio/health/live', timeout=2.0); raise SystemExit(0 if r.status_code==200 else 1)" && break
+            sleep 1
+          done
+          SKILLGRAPH_TEST_MINIO_ENDPOINT="http://127.0.0.1:9000" SKILLGRAPH_TEST_MINIO_ACCESS_KEY="minioadmin" SKILLGRAPH_TEST_MINIO_SECRET_KEY="minioadmin123" SKILLGRAPH_REQUIRE_LIVE_MINIO="1" python -m pytest tests/test_milestone13_security_reliability_audit.py -k "minio" -v --tb=short
 
   docker-runtime-smoke:
     name: Docker build, hardened non-root runtime & health probe
@@ -143,12 +179,14 @@ jobs:
       - python-test-and-static
       - dependency-cve-scan
       - postgres-rls-verify
+      - minio-s3-integration
       - docker-runtime-smoke
       - browser-e2e-and-a11y
     if: >-
       needs.python-test-and-static.result == 'success' &&
       needs.dependency-cve-scan.result == 'success' &&
       needs.postgres-rls-verify.result == 'success' &&
+      needs.minio-s3-integration.result == 'success' &&
       needs.docker-runtime-smoke.result == 'success' &&
       needs.browser-e2e-and-a11y.result == 'success'
     steps:

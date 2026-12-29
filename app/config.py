@@ -1,7 +1,9 @@
 """Environment-driven configuration with fail-closed production validation."""
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +16,7 @@ _VALID_ENVS = {"development", "test", "production"}
 _VALID_DB_BACKENDS = {"sqlite", "postgres"}
 _VALID_RATE_LIMIT_BACKENDS = {"auto", "memory", "postgres"}
 _VALID_STORAGE_BACKENDS = {"local", "s3"}
+_VALID_PG_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -54,6 +57,7 @@ class Settings:
     log_format: str
     expose_docs: bool
     allow_self_registration: bool = False
+    trusted_proxy_cidrs: tuple[str, ...] = ("127.0.0.1/32", "::1/128")
     db_backend: str = "sqlite"
     database_url: str = ""
     pg_app_role: str = "skillgraph_app"
@@ -63,8 +67,10 @@ class Settings:
     pg_statement_timeout_ms: int = 10000
     rate_limit_backend: str = "auto"
     rate_limit_max_rows: int = 50000
+    rate_limit_expected_workers: int = 4
     storage_backend: str = "local"
     s3_endpoint_url: str = ""
+    s3_public_endpoint_url: str = ""
     s3_bucket: str = ""
     s3_region: str = "us-east-1"
     s3_access_key_id: str = ""
@@ -72,6 +78,8 @@ class Settings:
     s3_prefix: str = "skillgraph-private"
     s3_use_path_style: bool = True
     s3_presign_ttl_seconds: int = 60
+    s3_send_acl_header: bool = True
+    s3_max_retries: int = 3
 
     @property
     def is_production(self) -> bool:
@@ -115,6 +123,26 @@ def load_settings() -> Settings:
     if storage_backend not in _VALID_STORAGE_BACKENDS:
         raise RuntimeError(f"Invalid SKILLGRAPH_STORAGE_BACKEND {storage_backend!r}; expected local or s3")
 
+    pg_app_role = (os.environ.get("SKILLGRAPH_PG_APP_ROLE") or "skillgraph_app").strip()
+    if pg_app_role and not _VALID_PG_IDENT_RE.fullmatch(pg_app_role):
+        raise RuntimeError(f"Invalid SKILLGRAPH_PG_APP_ROLE {pg_app_role!r}")
+
+    pg_pool_min = _parse_int(os.environ.get("SKILLGRAPH_PG_POOL_MIN"), default=1, minimum=1)
+    pg_pool_max = _parse_int(os.environ.get("SKILLGRAPH_PG_POOL_MAX"), default=10, minimum=1)
+    if pg_pool_max < pg_pool_min:
+        raise RuntimeError("SKILLGRAPH_PG_POOL_MAX must be >= SKILLGRAPH_PG_POOL_MIN")
+
+    proxies_raw = os.environ.get("SKILLGRAPH_TRUSTED_PROXIES")
+    if proxies_raw is None:
+        proxies_raw = "127.0.0.1/32,::1/128"
+    trusted_proxies: list[str] = []
+    for item in proxies_raw.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        net = ipaddress.ip_network(tok, strict=False)
+        trusted_proxies.append(str(net))
+
     return Settings(
         env=env,
         signing_key=signing_key,
@@ -132,17 +160,20 @@ def load_settings() -> Settings:
         log_format=log_format,
         expose_docs=_parse_bool(os.environ.get("SKILLGRAPH_EXPOSE_DOCS"), default=not is_prod),
         allow_self_registration=_parse_bool(os.environ.get("SKILLGRAPH_ALLOW_SELF_REGISTRATION"), default=not is_prod),
+        trusted_proxy_cidrs=tuple(trusted_proxies),
         db_backend=db_backend,
         database_url=(os.environ.get("SKILLGRAPH_DATABASE_URL") or "").strip(),
-        pg_app_role=(os.environ.get("SKILLGRAPH_PG_APP_ROLE") or "skillgraph_app").strip(),
-        pg_pool_min=_parse_int(os.environ.get("SKILLGRAPH_PG_POOL_MIN"), default=1, minimum=1),
-        pg_pool_max=_parse_int(os.environ.get("SKILLGRAPH_PG_POOL_MAX"), default=10, minimum=1),
+        pg_app_role=pg_app_role,
+        pg_pool_min=pg_pool_min,
+        pg_pool_max=pg_pool_max,
         pg_connect_timeout=_parse_int(os.environ.get("SKILLGRAPH_PG_CONNECT_TIMEOUT"), default=5, minimum=1),
         pg_statement_timeout_ms=_parse_int(os.environ.get("SKILLGRAPH_PG_STATEMENT_TIMEOUT_MS"), default=10000, minimum=500),
         rate_limit_backend=rate_limit_backend,
         rate_limit_max_rows=_parse_int(os.environ.get("SKILLGRAPH_RATE_LIMIT_MAX_ROWS"), default=50000, minimum=100),
+        rate_limit_expected_workers=_parse_int(os.environ.get("SKILLGRAPH_EXPECTED_WORKERS"), default=4, minimum=1),
         storage_backend=storage_backend,
         s3_endpoint_url=(os.environ.get("SKILLGRAPH_S3_ENDPOINT_URL") or "").strip().rstrip("/"),
+        s3_public_endpoint_url=(os.environ.get("SKILLGRAPH_S3_PUBLIC_ENDPOINT_URL") or "").strip().rstrip("/"),
         s3_bucket=(os.environ.get("SKILLGRAPH_S3_BUCKET") or "").strip(),
         s3_region=(os.environ.get("SKILLGRAPH_S3_REGION") or "us-east-1").strip(),
         s3_access_key_id=(os.environ.get("SKILLGRAPH_S3_ACCESS_KEY_ID") or "").strip(),
@@ -150,6 +181,8 @@ def load_settings() -> Settings:
         s3_prefix=(os.environ.get("SKILLGRAPH_S3_PREFIX") or "skillgraph-private").strip("/"),
         s3_use_path_style=_parse_bool(os.environ.get("SKILLGRAPH_S3_USE_PATH_STYLE"), default=True),
         s3_presign_ttl_seconds=_parse_int(os.environ.get("SKILLGRAPH_S3_PRESIGN_TTL_SECONDS"), default=60, minimum=10),
+        s3_send_acl_header=_parse_bool(os.environ.get("SKILLGRAPH_S3_SEND_ACL_HEADER"), default=True),
+        s3_max_retries=_parse_int(os.environ.get("SKILLGRAPH_S3_MAX_RETRIES"), default=3, minimum=1),
     )
 
 

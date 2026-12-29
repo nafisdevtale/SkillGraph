@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS users (
     erased_at             TIMESTAMPTZ,
     UNIQUE (tenant_id, id),
     CHECK (academic_verified_by IS NULL OR academic_verified_by <> id),
-    FOREIGN KEY (tenant_id, academic_verified_by) REFERENCES users(tenant_id, id)
+    FOREIGN KEY (tenant_id, academic_verified_by) REFERENCES users(tenant_id, id) DEFERRABLE INITIALLY DEFERRED
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS evidence (
     CHECK (supersedes_evidence_id IS NULL OR supersedes_evidence_id <> id),
     FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
     FOREIGN KEY (tenant_id, verified_by) REFERENCES users(tenant_id, id),
-    FOREIGN KEY (tenant_id, supersedes_evidence_id) REFERENCES evidence(tenant_id, id)
+    FOREIGN KEY (tenant_id, supersedes_evidence_id) REFERENCES evidence(tenant_id, id) DEFERRABLE INITIALLY DEFERRED
 );
 
 CREATE TABLE IF NOT EXISTS evidence_attachments (
@@ -441,7 +441,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_appeals_one_open_per_job
     ON appeals(tenant_id, user_id, job_id) WHERE state = 'open';
 
 CREATE OR REPLACE FUNCTION skillgraph.reject_audit_mutation()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
+RETURNS TRIGGER LANGUAGE plpgsql SET search_path = pg_catalog, skillgraph, pg_temp AS $$
 BEGIN
     RAISE EXCEPTION 'AUDIT_LOG_IMMUTABLE';
 END;
@@ -623,7 +623,7 @@ CREATE INDEX IF NOT EXISTS idx_rate_limit_expires
 
 -- PostgreSQL self-review DB enforcement on mock_reviews matching SQLite trigger parity
 CREATE OR REPLACE FUNCTION skillgraph.reject_mock_self_review()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
+RETURNS TRIGGER LANGUAGE plpgsql SET search_path = pg_catalog, skillgraph, pg_temp AS $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM skillgraph.mocks m
@@ -639,10 +639,14 @@ DROP TRIGGER IF EXISTS trg_mock_reviews_no_self ON mock_reviews;
 CREATE TRIGGER trg_mock_reviews_no_self BEFORE INSERT OR UPDATE ON mock_reviews
     FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_mock_self_review();
 
--- Tenant helper function (fails closed when app.current_tenant_id is unset)
+-- Tenant helper function (fails closed on empty/malformed/non-positive app.current_tenant_id)
 CREATE OR REPLACE FUNCTION skillgraph.current_tenant_id()
-RETURNS BIGINT LANGUAGE sql STABLE AS $$
-    SELECT NULLIF(current_setting('app.current_tenant_id', true), '')::BIGINT;
+RETURNS BIGINT LANGUAGE sql STABLE SET search_path = pg_catalog, skillgraph, pg_temp AS $$
+    SELECT CASE
+        WHEN COALESCE(current_setting('app.current_tenant_id', true), '') ~ '^[1-9][0-9]*$'
+        THEN current_setting('app.current_tenant_id', true)::BIGINT
+        ELSE NULL
+    END;
 $$;
 
 -- Least-privilege SECURITY DEFINER helpers for pre-auth lookup & global email uniqueness
@@ -745,6 +749,12 @@ $$;
 
 -- Least-privilege grants to skillgraph_app
 GRANT USAGE ON SCHEMA skillgraph TO skillgraph_app;
+REVOKE ALL ON FUNCTION
+    skillgraph.current_tenant_id(),
+    skillgraph.lookup_user_for_login(TEXT),
+    skillgraph.lookup_session_and_user(TEXT, BIGINT),
+    skillgraph.check_email_exists(TEXT)
+FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION
     skillgraph.current_tenant_id(),
     skillgraph.lookup_user_for_login(TEXT),

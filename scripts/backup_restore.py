@@ -8,7 +8,9 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -183,6 +185,9 @@ def cmd_pg_backup(dsn: str, out_dir: Path) -> int:
                     continue
                 cur.execute(f"SELECT * FROM {tbl}")
                 cols = [d.name for d in cur.description]
+                order_clause = " ORDER BY id ASC" if "id" in cols else ""
+                if order_clause:
+                    cur.execute(f"SELECT * FROM {tbl}{order_clause}")
                 rows = [dict(zip(cols, row)) for row in cur.fetchall()]
                 tables_data[tbl] = rows
                 counts[tbl] = len(rows)
@@ -280,75 +285,342 @@ def cmd_pg_restore_verify(backup_path: Path, target_dsn: str) -> int:
                     )
         conn.commit()
 
-        restored_counts: dict[str, int] = {}
+    restored_counts: dict[str, int] = {}
+    rls_tables_ok = True
+    with psycopg.connect(target_dsn, connect_timeout=5) as conn:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL search_path TO skillgraph, public")
             for tbl in snap.get("table_counts", {}):
                 restored_counts[tbl] = int(cur.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            rls_row = cur.execute(
+                "SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname='skillgraph' AND c.relname='users' AND c.relrowsecurity AND c.relforcerowsecurity"
+            ).fetchone()
+            rls_tables_ok = bool(rls_row and int(rls_row[0]) == 1)
 
-    ok = restored_counts == snap.get("table_counts", {})
+    ok = restored_counts == snap.get("table_counts", {}) and rls_tables_ok
     out = {
         "restored": ok,
         "sha256": digest,
         "expected_counts": snap.get("table_counts", {}),
         "restored_counts": restored_counts,
+        "rls_enforced": rls_tables_ok,
         "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
     }
     print(json.dumps(out, indent=2))
     return 0 if ok else 1
 
 
+def _load_snapshot_attachments(snap_db_path: Path | None, snap_pg_json: Path | None) -> list[dict]:
+    if snap_pg_json is not None and snap_pg_json.is_file():
+        snap = json.loads(snap_pg_json.read_text(encoding="utf-8"))
+        return list(snap.get("tables", {}).get("evidence_attachments", []))
+    if snap_db_path is not None and snap_db_path.is_file():
+        conn = sqlite3.connect(str(snap_db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_attachments'"
+            ).fetchone()
+            if not has_tbl:
+                return []
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, tenant_id, evidence_id, storage_relpath, size_bytes, sha256 "
+                    "FROM evidence_attachments ORDER BY id ASC"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+    return []
+
+
+def _find_bundle_snapshots(bundle_dir: Path) -> tuple[Path | None, Path | None]:
+    pg_snaps = sorted(p for p in bundle_dir.glob("skillgraph-pg-*.json") if not p.name.endswith(".meta.json"))
+    sq_snaps = sorted(bundle_dir.glob("*.db"))
+    return (sq_snaps[0] if sq_snaps else None, pg_snaps[0] if pg_snaps else None)
+
+
 def cmd_bundle_backup(out_dir: Path, db_path: Path | None = None, pg_dsn: str | None = None) -> int:
     from app.config import load_settings
-    from app.storage import get_storage_backend
+    from app.storage import StorageError, get_storage_backend
 
     started = time.monotonic()
     cfg = load_settings()
     out_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(out_dir, 0o700)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_id = f"sg-rp-{stamp}-{uuid.uuid4().hex[:8]}"
     bundle_dir = out_dir / f"bundle-{stamp}"
+    if bundle_dir.exists():
+        bundle_dir = out_dir / f"bundle-{stamp}-{uuid.uuid4().hex[:6]}"
     bundle_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(bundle_dir, 0o700)
 
-    if pg_dsn or cfg.db_backend == "postgres":
+    is_pg = bool(pg_dsn or cfg.db_backend == "postgres")
+    if is_pg:
         rc = cmd_pg_backup(pg_dsn or cfg.database_url, bundle_dir)
     else:
         rc = cmd_backup(db_path or (ROOT / "skillgraph.db"), bundle_dir)
     if rc != 0:
         return rc
 
+    sq_snap, pg_snap = _find_bundle_snapshots(bundle_dir)
+    db_attachments = _load_snapshot_attachments(sq_snap, pg_snap)
     storage = get_storage_backend(cfg)
     obj_dir = bundle_dir / "objects"
     obj_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(obj_dir, 0o700)
+
     manifest: list[dict] = []
-    for key in storage.list_keys():
-        tid_str = key.split("/", 1)[0]
-        if not tid_str.isdigit():
+    missing_referenced: list[str] = []
+    checksum_mismatches: list[dict] = []
+    size_mismatches: list[dict] = []
+    referenced_keys: set[str] = set()
+
+    for rec in db_attachments:
+        key = str(rec["storage_relpath"])
+        tid = int(rec["tenant_id"])
+        expected_sha = str(rec["sha256"])
+        expected_size = int(rec["size_bytes"])
+        referenced_keys.add(key)
+        try:
+            blob = storage.get_object(key, tenant_id=tid)
+        except (StorageError, OSError):
+            missing_referenced.append(key)
             continue
-        blob = storage.get_object(key, tenant_id=int(tid_str))
+
+        actual_sha = hashlib.sha256(blob).hexdigest()
+        actual_size = len(blob)
+        if actual_size != expected_size:
+            size_mismatches.append({"key": key, "expected": expected_size, "actual": actual_size})
+            continue
+        if actual_sha != expected_sha:
+            checksum_mismatches.append({"key": key, "expected": expected_sha, "actual": actual_sha})
+            continue
+
         target = obj_dir / key
         target.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(target.parent, 0o700)
         target.write_bytes(blob)
         os.chmod(target, 0o600)
+        written_sha = _sha256(target)
+        if written_sha != expected_sha:
+            checksum_mismatches.append({"key": key, "expected": expected_sha, "actual": written_sha})
+            continue
+
         manifest.append({
+            "attachment_id": rec["id"],
+            "tenant_id": tid,
+            "evidence_id": rec["evidence_id"],
             "key": key,
-            "size_bytes": len(blob),
-            "sha256": hashlib.sha256(blob).hexdigest(),
+            "size_bytes": actual_size,
+            "sha256": actual_sha,
         })
-    m_path = bundle_dir / "storage_manifest.json"
-    m_path.write_text(json.dumps({"objects": manifest, "backend": storage.backend_name}, indent=2) + "\n", encoding="utf-8")
-    os.chmod(m_path, 0o600)
+
+    # Non-destructive scan of live storage solely to report unreferenced objects
+    unreferenced_keys: list[str] = []
+    try:
+        unreferenced_keys = sorted(k for k in storage.list_keys() if k not in referenced_keys)
+    except Exception:
+        pass
+
+    consistent = not missing_referenced and not checksum_mismatches and not size_mismatches and len(manifest) == len(db_attachments)
+    status_label = "VERIFIED_CONSISTENT" if consistent else "INCONSISTENT_INCOMPLETE"
+
+    s_manifest = {
+        "backup_id": backup_id,
+        "created_at_utc": stamp,
+        "backend": storage.backend_name,
+        "point_in_time_coordination": "snapshot_then_object_verification",
+        "recovery_point_status": status_label,
+        "db_referenced_count": len(db_attachments),
+        "objects": manifest,
+        "missing_referenced_objects": missing_referenced,
+        "checksum_mismatches": checksum_mismatches,
+        "size_mismatches": size_mismatches,
+        "unreferenced_objects_in_storage": unreferenced_keys,
+    }
+    (bundle_dir / "storage_manifest.json").write_text(json.dumps(s_manifest, indent=2) + "\n", encoding="utf-8")
+    os.chmod(bundle_dir / "storage_manifest.json", 0o600)
+
+    rec_manifest = {
+        "manifest_version": "2.0",
+        **s_manifest,
+        "db_backend": "postgresql" if pg_snap else "sqlite",
+        "db_snapshot_file": (pg_snap or sq_snap).name if (pg_snap or sq_snap) else None,
+        "db_snapshot_sha256": _sha256(pg_snap or sq_snap) if (pg_snap or sq_snap) else None,
+        "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
+        "ok": consistent,
+    }
+    (bundle_dir / "recovery_manifest.json").write_text(json.dumps(rec_manifest, indent=2) + "\n", encoding="utf-8")
+    os.chmod(bundle_dir / "recovery_manifest.json", 0o600)
+
     print(json.dumps({
+        "backup_id": backup_id,
         "bundle_dir": str(bundle_dir),
         "storage_backend": storage.backend_name,
+        "point_in_time_coordination": "snapshot_then_object_verification",
+        "recovery_point_status": status_label,
+        "db_referenced_count": len(db_attachments),
         "objects_backed_up": len(manifest),
-        "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
-        "ok": True,
+        "missing_referenced_objects": missing_referenced,
+        "checksum_mismatches": checksum_mismatches,
+        "size_mismatches": size_mismatches,
+        "unreferenced_objects_in_storage": len(unreferenced_keys),
+        "elapsed_ms": rec_manifest["elapsed_ms"],
+        "ok": consistent,
     }, indent=2))
-    return 0
+    return 0 if consistent else 1
+
+
+def cmd_bundle_verify(bundle_dir: Path) -> int:
+    """Non-destructive consistency verification of a recovery bundle."""
+    if not bundle_dir.is_dir():
+        print(json.dumps({"ok": False, "error": "Bundle directory not found"}))
+        return 1
+    sq_snap, pg_snap = _find_bundle_snapshots(bundle_dir)
+    snap_file = pg_snap or sq_snap
+    if snap_file is None:
+        print(json.dumps({"ok": False, "error": "No database snapshot found in bundle"}))
+        return 1
+
+    db_ok = False
+    if sq_snap is not None:
+        meta_path = sq_snap.with_suffix(".db.meta.json")
+        meta_ok = True
+        if meta_path.is_file():
+            meta_ok = json.loads(meta_path.read_text(encoding="utf-8")).get("sha256") == _sha256(sq_snap)
+        db_ok = _verify_sqlite(sq_snap)["ok"] and meta_ok
+    else:
+        meta_path = pg_snap.with_suffix(".json.meta.json")
+        meta_ok = True
+        if meta_path.is_file():
+            meta_ok = json.loads(meta_path.read_text(encoding="utf-8")).get("sha256") == _sha256(pg_snap)
+        db_ok = meta_ok
+
+    rec_manifest_path = bundle_dir / "recovery_manifest.json"
+    manifest_only = not rec_manifest_path.is_file()
+    if rec_manifest_path.is_file():
+        rm = json.loads(rec_manifest_path.read_text(encoding="utf-8"))
+        if rm.get("db_snapshot_sha256") and rm.get("db_snapshot_sha256") != _sha256(snap_file):
+            db_ok = False
+
+    db_attachments = _load_snapshot_attachments(sq_snap, pg_snap)
+    obj_dir = bundle_dir / "objects"
+    missing_objects: list[str] = []
+    checksum_mismatches: list[str] = []
+    size_mismatches: list[str] = []
+    referenced_keys: set[str] = set()
+    verified_objects = 0
+
+    for rec in db_attachments:
+        key = str(rec["storage_relpath"])
+        referenced_keys.add(key)
+        fp = (obj_dir / key).resolve()
+        if not fp.is_relative_to(obj_dir.resolve()) or not fp.is_file():
+            missing_objects.append(key)
+            continue
+        if fp.stat().st_size != int(rec["size_bytes"]):
+            size_mismatches.append(key)
+            continue
+        if _sha256(fp) != str(rec["sha256"]):
+            checksum_mismatches.append(key)
+            continue
+        verified_objects += 1
+
+    unreferenced_in_bundle: list[str] = []
+    if obj_dir.is_dir():
+        for fp in sorted(obj_dir.rglob("*")):
+            if fp.is_file():
+                rel = fp.relative_to(obj_dir).as_posix()
+                if rel not in referenced_keys:
+                    unreferenced_in_bundle.append(rel)
+
+    ok = db_ok and not missing_objects and not checksum_mismatches and not size_mismatches and verified_objects == len(db_attachments)
+    out = {
+        "bundle_dir": str(bundle_dir),
+        "manifest_only_legacy_format": manifest_only,
+        "recovery_point_status": "VERIFIED_CONSISTENT" if (ok and not manifest_only) else ("VERIFIED_LEGACY_CONSISTENT" if ok else "INCONSISTENT_INCOMPLETE"),
+        "db_snapshot_valid": db_ok,
+        "db_referenced_count": len(db_attachments),
+        "verified_objects": verified_objects,
+        "missing_objects": missing_objects,
+        "checksum_mismatches": checksum_mismatches,
+        "size_mismatches": size_mismatches,
+        "unreferenced_in_bundle": unreferenced_in_bundle,
+        "ok": ok,
+    }
+    print(json.dumps(out, indent=2))
+    return 0 if ok else 1
+
+
+def cmd_bundle_restore_verify(bundle_dir: Path, target_dir: Path, target_dsn: str | None = None) -> int:
+    """Restore a bundle into a disposable target directory / PG schema and verify full DB + object consistency."""
+    import shutil
+
+    started = time.monotonic()
+    target_dir = target_dir.resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(target_dir, 0o700)
+    sq_snap, pg_snap = _find_bundle_snapshots(bundle_dir)
+    if sq_snap is None and pg_snap is None:
+        print(json.dumps({"ok": False, "error": "No snapshot found in bundle"}))
+        return 1
+
+    restored_obj_dir = target_dir / "objects"
+    restored_obj_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(restored_obj_dir, 0o700)
+
+    if pg_snap is not None:
+        if not target_dsn:
+            print(json.dumps({"ok": False, "error": "target_dsn required for PostgreSQL bundle restore"}))
+            return 1
+        rc = cmd_pg_restore_verify(pg_snap, target_dsn)
+        if rc != 0:
+            return rc
+    elif sq_snap is not None:
+        target_db = target_dir / "restored_skillgraph.db"
+        rc = cmd_restore(sq_snap, target_db, overwrite=True)
+        if rc != 0:
+            return rc
+
+    src_obj_dir = bundle_dir / "objects"
+    db_attachments = _load_snapshot_attachments(sq_snap, pg_snap)
+    missing: list[str] = []
+    mismatches: list[str] = []
+    restored_verified = 0
+    for rec in db_attachments:
+        key = str(rec["storage_relpath"])
+        src_fp = (src_obj_dir / key).resolve()
+        if not src_fp.is_relative_to(src_obj_dir.resolve()) or not src_fp.is_file():
+            missing.append(key)
+            continue
+        dst_fp = (restored_obj_dir / key).resolve()
+        if not dst_fp.is_relative_to(restored_obj_dir):
+            mismatches.append(key)
+            continue
+        dst_fp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_fp, dst_fp)
+        os.chmod(dst_fp, 0o600)
+        if _sha256(dst_fp) != str(rec["sha256"]) or dst_fp.stat().st_size != int(rec["size_bytes"]):
+            mismatches.append(key)
+            continue
+        restored_verified += 1
+
+    ok = not missing and not mismatches and restored_verified == len(db_attachments)
+    print(json.dumps({
+        "bundle_dir": str(bundle_dir),
+        "restored_dir": str(target_dir),
+        "restored_objects_verified": restored_verified,
+        "db_referenced_count": len(db_attachments),
+        "missing_objects": missing,
+        "checksum_mismatches": mismatches,
+        "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
+        "ok": ok,
+    }, indent=2))
+    return 0 if ok else 1
 
 
 def main() -> int:
@@ -380,6 +652,14 @@ def main() -> int:
     p_bb.add_argument("--db", type=Path, default=None)
     p_bb.add_argument("--dsn", default=None)
 
+    p_bv = sub.add_parser("bundle-verify")
+    p_bv.add_argument("--bundle", type=Path, required=True)
+
+    p_br = sub.add_parser("bundle-restore-verify")
+    p_br.add_argument("--bundle", type=Path, required=True)
+    p_br.add_argument("--target-dir", type=Path, required=True)
+    p_br.add_argument("--target-dsn", default=None)
+
     args = ap.parse_args()
     if args.cmd == "backup":
         return cmd_backup(args.db, args.out)
@@ -391,6 +671,10 @@ def main() -> int:
         return cmd_pg_backup(args.dsn, args.out)
     if args.cmd == "pg-restore-verify":
         return cmd_pg_restore_verify(args.backup, args.target_dsn)
+    if args.cmd == "bundle-verify":
+        return cmd_bundle_verify(args.bundle)
+    if args.cmd == "bundle-restore-verify":
+        return cmd_bundle_restore_verify(args.bundle, args.target_dir, target_dsn=args.target_dsn)
     return cmd_bundle_backup(args.out, db_path=args.db, pg_dsn=args.dsn)
 
 

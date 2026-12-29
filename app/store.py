@@ -73,6 +73,9 @@ def bind_request_tenant_box(initial_tenant_id: int | None = None) -> contextvars
 
 
 def unbind_request_tenant_box(token: contextvars.Token[list[int | None] | None]) -> None:
+    box = _CURRENT_TENANT_BOX.get()
+    if box is not None:
+        box[0] = None
     _CURRENT_TENANT_BOX.reset(token)
 
 
@@ -132,43 +135,147 @@ class _PgRow(dict):
         return super().__getitem__(key)
 
 
-def _translate_qmarks_outside_literals(sql: str) -> str:
+_DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
+_TENANT_SCOPED_PG_TABLES = (
+    "users", "student_profiles", "sessions", "claims", "evidence", "evidence_attachments",
+    "jobs", "applications", "application_stage_transitions", "placement_schedules", "schedule_history",
+    "placement_offers", "offer_outcomes_audit", "appeals", "learning_progress",
+    "learning_actions", "learning_action_evidence", "eligibility_decisions",
+    "consent_history", "mocks", "mock_reviews", "audit_events", "idempotency_records",
+    "reviewer_coi_declarations",
+)
+
+
+def _scan_sql(sql: str, *, replace_qmarks: bool = True, strip_non_code: bool = False) -> str:
+    """Lexer handling PG/SQLite literals, comments, quoted identifiers, dollar-quotes, and JSONB ?|/?&."""
     out: list[str] = []
-    in_single = False
     i = 0
     n = len(sql)
     while i < n:
         ch = sql[i]
+        # Line comment: -- ... \n
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            end = sql.find("\n", i)
+            seg = sql[i:] if end == -1 else sql[i : end + 1]
+            out.append(" " if strip_non_code else seg)
+            i = n if end == -1 else end + 1
+            continue
+        # Block comment: /* ... */ (supports PostgreSQL nested block comments)
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if sql[j] == "/" and j + 1 < n and sql[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif sql[j] == "*" and j + 1 < n and sql[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            out.append(" " if strip_non_code else sql[i:j])
+            i = j
+            continue
+        # Double-quoted identifier: "col""name"
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if sql[j] == '"':
+                    if j + 1 < n and sql[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(" " if strip_non_code else sql[i:j])
+            i = j
+            continue
+        # PostgreSQL E'...' backslash-escaped string literal
+        if (ch in ("e", "E")) and i + 1 < n and sql[i + 1] == "'":
+            j = i + 2
+            while j < n:
+                if sql[j] == "\\":
+                    j += 2
+                    continue
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(" '' " if strip_non_code else sql[i:j])
+            i = j
+            continue
+        # Standard SQL single-quoted string literal: 'it''s'
         if ch == "'":
-            out.append(ch)
-            if in_single and i + 1 < n and sql[i + 1] == "'":
-                out.append("'")
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(" '' " if strip_non_code else sql[i:j])
+            i = j
+            continue
+        # PostgreSQL dollar-quoted string: $tag$...$tag$
+        if ch == "$":
+            m_tag = _DOLLAR_TAG_RE.match(sql, i)
+            if m_tag:
+                tag = m_tag.group(0)
+                end_idx = sql.find(tag, m_tag.end())
+                j = (end_idx + len(tag)) if end_idx != -1 else n
+                out.append(" '' " if strip_non_code else sql[i:j])
+                i = j
+                continue
+        # Parameter placeholder vs PostgreSQL JSONB operators (?|, ?&)
+        if ch == "?" and replace_qmarks:
+            if i + 1 < n and sql[i + 1] in ("|", "&"):
+                out.append(sql[i : i + 2])
                 i += 2
                 continue
-            in_single = not in_single
-        elif ch == "?" and not in_single:
             out.append("%s")
-        else:
-            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
         i += 1
     return "".join(out)
 
 
+def _translate_qmarks_outside_literals(sql: str) -> str:
+    return _scan_sql(sql, replace_qmarks=True, strip_non_code=False)
+
+
+def _strip_sql_literals_and_comments(sql: str) -> str:
+    return _scan_sql(sql, replace_qmarks=False, strip_non_code=True)
+
+
 def _translate_sql_to_postgres(sql: str, *, allow_returning_id: bool = True) -> tuple[str, bool]:
     translated = _translate_qmarks_outside_literals(sql.strip())
+    stripped_raw = _strip_sql_literals_and_comments(translated).strip()
+    stripped_upper = stripped_raw.upper()
     had_or_ignore = False
-    m = _INSERT_INTO_RE.match(translated)
+    m = _INSERT_INTO_RE.match(stripped_raw)
     returning_id = False
     if m:
         if m.group(1):
             had_or_ignore = True
-            translated = _INSERT_INTO_RE.sub(f"INSERT INTO {m.group(2)}", translated, count=1)
+            translated = re.sub(
+                r"\bINSERT\s+OR\s+IGNORE\s+INTO\s+" + re.escape(m.group(2)),
+                f"INSERT INTO {m.group(2)}",
+                translated,
+                count=1,
+                flags=re.IGNORECASE,
+            )
         tbl = m.group(2).split(".")[-1].lower()
         has_semicolon = translated.endswith(";")
         core = translated[:-1].rstrip() if has_semicolon else translated
-        if had_or_ignore and "ON CONFLICT" not in core.upper():
+        if had_or_ignore and not re.search(r"\bON\s+CONFLICT\b", stripped_upper):
             core = f"{core} ON CONFLICT DO NOTHING"
-        if allow_returning_id and tbl in _PG_TABLES_WITH_ID and "RETURNING" not in core.upper():
+        if allow_returning_id and tbl in _PG_TABLES_WITH_ID and not re.search(r"\bRETURNING\b", stripped_upper):
             core = f"{core} RETURNING id"
             returning_id = True
         translated = core + (";" if has_semicolon else "")
@@ -235,7 +342,8 @@ class _PgConnectionWrapper:
 def _configure_pg_conn(raw_conn: Any, statement_timeout_ms: int) -> None:
     raw_conn.autocommit = False
     with raw_conn.cursor() as cur:
-        cur.execute("SET search_path TO skillgraph, public")
+        cur.execute("SET TIME ZONE 'UTC'")
+        cur.execute("SET search_path TO skillgraph")
         cur.execute(f"SET statement_timeout = {int(statement_timeout_ms)}")
     raw_conn.commit()
 
@@ -243,16 +351,25 @@ def _configure_pg_conn(raw_conn: Any, statement_timeout_ms: int) -> None:
 def _reset_pg_conn(raw_conn: Any) -> None:
     from psycopg.pq import TransactionStatus
 
-    if raw_conn.info.transaction_status != TransactionStatus.IDLE:
-        raw_conn.rollback()
-    prev_ac = raw_conn.autocommit
     try:
+        if raw_conn.info.transaction_status != TransactionStatus.IDLE:
+            raw_conn.rollback()
+        prev_ac = raw_conn.autocommit
         raw_conn.autocommit = True
-        with raw_conn.cursor() as cur:
-            # Clears session GUCs (`app.current_tenant_id`), temporary tables, and `SET ROLE`
-            cur.execute("DISCARD ALL")
-    finally:
-        raw_conn.autocommit = prev_ac
+        try:
+            with raw_conn.cursor() as cur:
+                # Clears session GUCs (`app.current_tenant_id`), temporary tables, and `SET ROLE`
+                cur.execute("DISCARD ALL")
+        finally:
+            if not raw_conn.closed:
+                raw_conn.autocommit = prev_ac
+    except BaseException as exc:
+        log_structured("warning", "pool.reset_failed_discarded", error_type=type(exc).__name__)
+        try:
+            raw_conn.close()
+        except Exception:
+            pass
+        raise
 
 
 def _get_pg_pool(cfg: Settings):
@@ -264,6 +381,7 @@ def _get_pg_pool(cfg: Settings):
         cfg.pg_pool_max,
         cfg.pg_connect_timeout,
         cfg.pg_statement_timeout_ms,
+        cfg.pg_app_role,
     )
     with _PG_POOL_LOCK:
         pool = _PG_POOLS.get(key)
@@ -277,6 +395,9 @@ def _get_pg_pool(cfg: Settings):
                 min_size=cfg.pg_pool_min,
                 max_size=cfg.pg_pool_max,
                 timeout=float(cfg.pg_connect_timeout),
+                max_idle=300.0,
+                max_lifetime=3600.0,
+                check=ConnectionPool.check_connection,
                 kwargs={"connect_timeout": cfg.pg_connect_timeout},
                 configure=lambda c: _configure_pg_conn(c, timeout_ms),
                 reset=_reset_pg_conn,
@@ -290,9 +411,9 @@ def close_db_pools() -> None:
     with _PG_POOL_LOCK:
         for pool in list(_PG_POOLS.values()):
             try:
-                pool.close()
-            except Exception:
-                pass
+                pool.close(timeout=5.0)
+            except Exception as exc:
+                log_structured("warning", "pool.close_error", error_type=type(exc).__name__)
         _PG_POOLS.clear()
 
 
@@ -311,26 +432,35 @@ def pg_pool_stats() -> dict[str, Any]:
 def connection(*, immediate: bool = False, tenant_id: int | None = None, as_owner: bool = False):
     cfg = load_settings()
     if cfg.db_backend == "postgres":
+        from psycopg import sql as psql
+
         effective_tid = tenant_id if tenant_id is not None else get_request_tenant_id()
         pool = _get_pg_pool(cfg)
         with pool.connection() as raw_conn:
             try:
                 with raw_conn.cursor() as cur:
-                    cur.execute("SET LOCAL search_path TO skillgraph, public")
+                    cur.execute("SET LOCAL search_path TO skillgraph")
                     cur.execute(f"SET LOCAL statement_timeout = {int(cfg.pg_statement_timeout_ms)}")
                     if not as_owner and cfg.pg_app_role:
+                        cur.execute("SELECT current_user")
+                        curr_user = cur.fetchone()[0]
+                        if curr_user != cfg.pg_app_role:
+                            cur.execute(psql.SQL("SET LOCAL ROLE {}").format(psql.Identifier(cfg.pg_app_role)))
                         cur.execute("SELECT current_user, rolbypassrls, rolsuper FROM pg_roles WHERE rolname = current_user")
                         role_info = cur.fetchone()
-                        if role_info and role_info[0] != cfg.pg_app_role and (role_info[1] or role_info[2]):
-                            # Downgrade privileged bootstrap credentials cleanly to NOBYPASSRLS runtime role
-                            cur.execute(f"SET LOCAL ROLE {cfg.pg_app_role}")
+                        if not role_info or role_info[0] != cfg.pg_app_role or role_info[1] or role_info[2]:
+                            raise RuntimeError("PostgreSQL runtime role failed least-privilege NOBYPASSRLS verification")
                     tid_str = str(int(effective_tid)) if effective_tid is not None else ""
                     cur.execute("SELECT set_config('app.current_tenant_id', %s, true)", (tid_str,))
                 wrapper = _PgConnectionWrapper(raw_conn)
                 yield wrapper
                 raw_conn.commit()
-            except Exception:
-                raw_conn.rollback()
+            except BaseException:
+                try:
+                    if not raw_conn.closed:
+                        raw_conn.rollback()
+                except Exception:
+                    pass
                 raise
         return
 
@@ -346,8 +476,11 @@ def connection(*, immediate: bool = False, tenant_id: int | None = None, as_owne
     try:
         yield c
         c.commit()
-    except Exception:
-        c.rollback()
+    except BaseException:
+        try:
+            c.rollback()
+        except Exception:
+            pass
         raise
     finally:
         c.close()
@@ -363,19 +496,28 @@ def check_db_readiness() -> dict[str, Any]:
     if cfg.db_backend == "postgres":
         with connection(tenant_id=None) as c:
             c.execute("SELECT 1").fetchone()
-            row = c.execute(
-                "SELECT c.relrowsecurity, c.relforcerowsecurity, r.rolbypassrls, r.rolsuper, current_user "
-                "FROM pg_class c "
-                "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "JOIN pg_roles r ON r.rolname = current_user "
-                "WHERE n.nspname='skillgraph' AND c.relname='users'"
+            role_row = c.execute(
+                "SELECT current_user, r.rolbypassrls, r.rolsuper "
+                "FROM pg_roles r WHERE r.rolname = current_user"
             ).fetchone()
+            placeholders = ", ".join("?" for _ in _TENANT_SCOPED_PG_TABLES)
+            rls_rows = c.execute(
+                "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity "
+                "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                f"WHERE n.nspname='skillgraph' AND c.relname IN ({placeholders})",
+                _TENANT_SCOPED_PG_TABLES,
+            ).fetchall()
+            rls_by_name = {str(r["relname"]): r for r in rls_rows}
+            missing_or_disabled = [
+                t for t in _TENANT_SCOPED_PG_TABLES
+                if t not in rls_by_name
+                or not (rls_by_name[t]["relrowsecurity"] and rls_by_name[t]["relforcerowsecurity"])
+            ]
             rls_active = bool(
-                row
-                and row["relrowsecurity"]
-                and row["relforcerowsecurity"]
-                and not row["rolbypassrls"]
-                and not row["rolsuper"]
+                role_row
+                and not role_row["rolbypassrls"]
+                and not role_row["rolsuper"]
+                and len(missing_or_disabled) == 0
             )
             mig_row = c.execute(
                 "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
@@ -385,7 +527,9 @@ def check_db_readiness() -> dict[str, Any]:
             "backend": "postgres",
             "database": "ok",
             "rls_active": rls_active,
-            "runtime_role": str(row["current_user"]) if row else "unknown",
+            "rls_tables_verified": len(_TENANT_SCOPED_PG_TABLES) - len(missing_or_disabled),
+            "rls_tables_expected": len(_TENANT_SCOPED_PG_TABLES),
+            "runtime_role": str(role_row["current_user"]) if role_row else "unknown",
             "schema_version": current_max,
             "migrations_current": current_max >= expected_max,
             "pool": pg_pool_stats(),
@@ -393,8 +537,14 @@ def check_db_readiness() -> dict[str, Any]:
 
     with connection() as c:
         c.execute("SELECT 1").fetchone()
-        applied = get_applied_migrations(c)
-        current_max = max((int(m["version"]) for m in applied), default=0)
+        has_mig = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone()
+        if has_mig:
+            mig_row = c.execute("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations").fetchone()
+            current_max = int(mig_row["v"]) if mig_row else 0
+        else:
+            current_max = 0
     return {
         "backend": "sqlite",
         "database": "ok",
@@ -505,12 +655,24 @@ def log_security_failure(
     cfg = load_settings()
     try:
         if cfg.db_backend == "postgres":
-            with connection(tenant_id=tenant_id) as c:
-                c.execute(
-                    "INSERT INTO security_failure_audit(tenant_id, actor_id, operation, failure_code, http_status, detail, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (tenant_id, actor_id, operation[:120], failure_code[:80], int(http_status), safe_detail, stamp),
-                )
+            # Use an independent short-timeout non-pooled connection so failure auditing
+            # never deadlocks even when pg_pool_max=1 and caller holds a transaction.
+            import psycopg
+            from psycopg import sql as psql
+
+            with psycopg.connect(cfg.database_url, connect_timeout=min(3, cfg.pg_connect_timeout)) as raw:
+                with raw.cursor() as cur:
+                    cur.execute("SET LOCAL search_path TO skillgraph")
+                    if cfg.pg_app_role:
+                        cur.execute("SELECT current_user")
+                        if cur.fetchone()[0] != cfg.pg_app_role:
+                            cur.execute(psql.SQL("SET LOCAL ROLE {}").format(psql.Identifier(cfg.pg_app_role)))
+                    cur.execute(
+                        "INSERT INTO security_failure_audit(tenant_id, actor_id, operation, failure_code, http_status, detail, created_at) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                        (tenant_id, actor_id, operation[:120], failure_code[:80], int(http_status), safe_detail, stamp),
+                    )
+                raw.commit()
             return
 
         DB.parent.mkdir(parents=True, exist_ok=True)

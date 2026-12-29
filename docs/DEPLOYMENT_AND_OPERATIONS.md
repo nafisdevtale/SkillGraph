@@ -41,22 +41,32 @@ python3 scripts/backup_restore.py backup --db /data/skillgraph.db --out ./backup
 python3 scripts/backup_restore.py verify --backup ./backups/<file>.db
 python3 scripts/backup_restore.py restore --backup ./backups/<file>.db --target /data/skillgraph.db --overwrite
 
-# Coordinated SQLite + attachment manifest bundle backup
-python3 scripts/backup_restore.py bundle-backup --db /data/skillgraph.db --uploads /data/uploads --out ./backups
+# Coordinated recovery-point bundle backup (`recovery_manifest.json` snapshot + SHA-256 object verification;
+# distinct from manifest-only legacy backups), non-destructive verify, and disposable restore drill
+SKILLGRAPH_UPLOAD_DIR=/data/uploads python3 scripts/backup_restore.py bundle-backup --db /data/skillgraph.db --out ./backups
+python3 scripts/backup_restore.py bundle-verify --bundle ./backups/bundle-<timestamp>
+python3 scripts/backup_restore.py bundle-restore-verify --bundle ./backups/bundle-<timestamp> --target-dir /tmp/sg_restore_drill
 
 # PostgreSQL 16 logical snapshot & disposable restore verification (measures RTO elapsed_ms)
 python3 scripts/backup_restore.py pg-backup --dsn "$SKILLGRAPH_DATABASE_URL" --out ./pg_backups
 python3 scripts/backup_restore.py pg-restore-verify --backup ./pg_backups/<file>.json --target-dsn "$TEST_PG_DSN"
 
 # Reversible Local <-> S3-compatible private attachment migration
+# Note: --delete-verified-local requires --confirm-delete-local, 100% SHA-256 readback verification,
+# and non-local active SKILLGRAPH_STORAGE_BACKEND (unless --force-while-local-active).
 python3 scripts/migrate_storage.py copy-to-s3
 python3 scripts/migrate_storage.py sync-to-local --target-dir ./uploads_restored
 ```
 
-## 6. Health, Readiness & Operational Status
+## 6. Health, Readiness & Shared Rate-Limiter Outage Policy
 - Liveness: `GET /api/health` and `GET /api/health/live` → `200` (`{"status": "ok", "ai_model_in_use": false, "agents_implemented": false}`)
-- Readiness: `GET /api/health/ready` → `200` when active DB backend (`sqlite` or `postgres` with `NOBYPASSRLS` + `FORCE ROW LEVEL SECURITY` active), migrations (`001`–`010`), storage backend (`local` or `s3`), and rate-limiter checks pass; `503` otherwise.
-- Operational overview (`platform_admin` only): `GET /api/admin/ops/status` → reports schema version, DB/pool/RLS status, storage backend health, rate-limiter backend metrics, last retention run, 24h security failure count, and programme locks.
+- Readiness: `GET /api/health/ready` → `200` when active DB backend (`sqlite` or `postgres` with `NOBYPASSRLS` + `FORCE ROW LEVEL SECURITY` verified across all 24 tenant tables), migrations (`001`–`010`), storage backend (`local` or `s3`), and shared rate limiter pass; `503` otherwise (including when `PostgresRateLimiter` is `degraded`).
+- Operational overview (`platform_admin` only): `GET /api/admin/ops/status` → reports schema version, DB/pool/RLS status, storage backend health, rate-limiter mode (`shared_atomic_postgres` vs `degraded_per_worker_emergency_local_throttle`), last retention run, 24h security failure count, and programme locks.
+- **Shared Rate-Limiter Outage Behavior (`PostgresRateLimiter`):**
+  - `GET /api/health`, `GET /api/health/live`, `GET /api/health/ready`: Exempt from rate limiting so orchestrators observe `200`/`503` probes reliably.
+  - Sensitive mutations (`POST /api/me/erasure`, `POST /api/auth/change-password`): **Fail closed (`HTTP 503` + `Retry-After`)** whenever shared PostgreSQL counter enforcement is unavailable.
+  - Authentication (`/api/auth/*`), attachment uploads, and standard API routes: Fall back to **per-worker local emergency LRU throttling** scaled down by `SKILLGRAPH_EXPECTED_WORKERS` (`limit // max(2, workers)`), explicitly reported as non-shared (`shared_enforcement_active: false`) rather than global protection.
+  - Proxy client IP extraction trusts `X-Forwarded-For` right-to-left **only** when the peer socket belongs to `SKILLGRAPH_TRUSTED_PROXIES`.
 
 ## 7. Rollback Procedure
 1. Stop the API process/container.

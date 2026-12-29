@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import random
 import re
@@ -26,11 +27,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import store
 from .config import load_settings, validate_production_config
 from .migrations import MIGRATIONS, get_applied_migrations
 from .security import (
+    RateLimiterOutageError,
     configure_logging,
     log_structured,
     pw_check,
@@ -541,8 +544,47 @@ WEB = Path(__file__).resolve().parents[1] / "web"
 app.mount("/assets", StaticFiles(directory=WEB), name="assets")
 
 
+def _is_trusted_proxy_ip(ip_str: str, trusted_cidrs: tuple[str, ...]) -> bool:
+    if not trusted_cidrs:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for cidr in trusted_cidrs:
+        try:
+            if addr in ipaddress.ip_network(cidr, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _client_ip(request: Request) -> str:
-    return request.client.host if request.client else "unknown"
+    raw_peer = request.client.host if request.client else ""
+    try:
+        peer_addr = ipaddress.ip_address(raw_peer).compressed if raw_peer else "unknown"
+    except ValueError:
+        return "unknown"
+
+    cfg = load_settings()
+    if not _is_trusted_proxy_ip(peer_addr, cfg.trusted_proxy_cidrs):
+        return peer_addr
+
+    xff = request.headers.get("X-Forwarded-For") or ""
+    if not xff.strip():
+        return peer_addr
+
+    # Walk right-to-left: strip trusted proxy hops until first untrusted valid client IP
+    parts = [p.strip() for p in xff.split(",") if p.strip()]
+    for tok in reversed(parts):
+        try:
+            cand = ipaddress.ip_address(tok).compressed
+        except ValueError:
+            return peer_addr
+        if not _is_trusted_proxy_ip(cand, cfg.trusted_proxy_cidrs):
+            return cand
+    return peer_addr
 
 
 def _security_headers(response: Response, path: str, cookie_secure: bool, req_id: str) -> None:
@@ -594,7 +636,22 @@ async def security_and_logging_middleware(request: Request, call_next):
             else:
                 bucket = "api"
                 limit = cfg.rate_limit_per_min
-            allowed, retry_after = rate_limiter.allow(bucket, ip, limit, window_seconds=60)
+            try:
+                allowed, retry_after = await run_in_threadpool(
+                    rate_limiter.allow,
+                    bucket,
+                    ip,
+                    limit,
+                    window_seconds=60,
+                )
+            except RateLimiterOutageError:
+                resp = JSONResponse(
+                    status_code=503,
+                    content={"detail": "Service temporarily unavailable: shared security throttling degraded", "request_id": req_id},
+                    headers={"Retry-After": "5"},
+                )
+                _security_headers(resp, path, cfg.cookie_secure, req_id)
+                return resp
             if not allowed:
                 resp = JSONResponse(
                     status_code=429,
@@ -1281,6 +1338,9 @@ def health_ready():
     rl_info = rate_limiter.status()
     checks["rate_limiter"] = rl_info["status"]
     checks["rate_limit_backend"] = rl_info["backend"]
+    checks["rate_limit_shared_active"] = rl_info.get("shared_enforcement_active", False)
+    if rl_info["status"] == "degraded":
+        ready = False
     checks["ai_agents"] = "disabled_not_implemented"
     status_code = 200 if ready else 503
     return JSONResponse(status_code=status_code, content={"ready": ready, "checks": checks})
@@ -2436,13 +2496,13 @@ async def upload_attachment(
             data = base64.b64decode(body.content_base64, validate=True)
         except Exception:
             raise HTTPException(400, "Invalid base64 attachment payload")
-        return _store_attachment_bytes(evidence_id, body.filename, body.content_type, data, u)
+        return await run_in_threadpool(_store_attachment_bytes, evidence_id, body.filename, body.content_type, data, u)
     # Raw binary upload fallback (no multipart parser dependency required)
     filename = request.headers.get("X-Filename") or ""
     if not filename:
         raise HTTPException(400, "Missing X-Filename header")
     data = await _read_bounded_body(request, cfg.max_upload_bytes)
-    return _store_attachment_bytes(evidence_id, filename, ctype, data, u)
+    return await run_in_threadpool(_store_attachment_bytes, evidence_id, filename, ctype, data, u)
 
 
 @app.get("/api/evidence/{evidence_id}/attachments")
@@ -2489,6 +2549,17 @@ def download_attachment(evidence_id: int, att_id: int, u=Depends(principal)):
         raise HTTPException(404, "Attachment file unavailable")
     except StorageBackendError:
         raise HTTPException(503, "Private attachment storage is temporarily unavailable")
+    blob_sha = hashlib.sha256(blob).hexdigest()
+    if blob_sha != att["sha256"] or len(blob) != int(att["size_bytes"]):
+        log_security_failure(
+            tenant_id=u["tenant_id"],
+            actor_id=u["id"],
+            operation=f"GET:/api/evidence/{evidence_id}/attachments/{att_id}",
+            failure_code="STORAGE_INTEGRITY_MISMATCH",
+            http_status=500,
+            detail="Stored object checksum or size diverged from evidence_attachments record",
+        )
+        raise HTTPException(500, "Private attachment integrity check failed")
     safe_name = att["original_filename"].replace('"', "").replace("\r", "").replace("\n", "")
     return Response(
         content=blob,
@@ -2947,11 +3018,20 @@ def erase_my_account(body: ErasureInput, response: Response, u=Depends(principal
         )
         c.execute("UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now, u["id"]))
         log_event(c, u["tenant_id"], u["id"], "privacy.account_erased", {"files_removed": len(keys_to_remove)})
+
+    failed_object_deletes = 0
+    for key in keys_to_remove:
         try:
-            for key in keys_to_remove:
-                storage.delete_object(key, tenant_id=u["tenant_id"])
-        except StorageBackendError:
-            raise HTTPException(503, "Private storage backend unavailable during account erasure")
+            storage.delete_object(key, tenant_id=u["tenant_id"])
+        except StorageBackendError as exc:
+            failed_object_deletes += 1
+            log_structured(
+                "warning",
+                "privacy.erasure_storage_cleanup_deferred",
+                tenant_id=u["tenant_id"],
+                user_id=u["id"],
+                error_type=type(exc).__name__,
+            )
 
     response.delete_cookie(SESSION_COOKIE, path="/")
     return {"erased": True, "files_removed": len(keys_to_remove), "erased_at": now}
@@ -6562,23 +6642,37 @@ def admin_ops_status(u=Depends(principal)):
         storage_info = {"backend": cfg.storage_backend, "status": f"error:{type(exc).__name__}"}
     rl_info = rate_limiter.status()
 
-    with connection(tenant_id=None) as c:
-        sec_24h = c.execute(
-            "SELECT COUNT(*) AS n FROM security_failure_audit WHERE created_at >= ?",
-            (since_24h,),
-        ).fetchone()["n"]
-        last_ret = c.execute(
-            "SELECT created_at, payload FROM platform_audit_events "
-            "WHERE action='platform.retention_run' ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-    return {
-        "service_status": "ok",
+    sec_24h: int | None = None
+    last_ret = None
+    metrics_ok = True
+    try:
+        with connection(tenant_id=None) as c:
+            sec_24h = int(
+                c.execute(
+                    "SELECT COUNT(*) AS n FROM security_failure_audit WHERE created_at >= ?",
+                    (since_24h,),
+                ).fetchone()["n"]
+            )
+            last_ret = c.execute(
+                "SELECT created_at, payload FROM platform_audit_events "
+                "WHERE action='platform.retention_run' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+    except Exception:
+        metrics_ok = False
+    degraded = (
+        db_info.get("database") != "ok"
+        or storage_info.get("status") != "ok"
+        or rl_info.get("status") == "degraded"
+        or not metrics_ok
+    )
+    body = {
+        "service_status": "degraded" if degraded else "ok",
         "environment": cfg.env,
         "uptime_seconds": round(time.monotonic() - _APP_START_MONO, 2),
         "database": db_info,
         "storage": storage_info,
         "rate_limiter": rl_info,
-        "security_failures_last_24h": int(sec_24h),
+        "security_failures_last_24h": sec_24h,
         "last_retention_run": {
             "at": last_ret["created_at"],
             "detail": _parse_json_safe(last_ret["payload"], {}),
@@ -6586,6 +6680,9 @@ def admin_ops_status(u=Depends(principal)):
         "ai_agents": "disabled_not_implemented",
         "external_anchoring_status": "PENDING_GOVERNANCE_DECISION_HO11",
     }
+    if not metrics_ok:
+        return JSONResponse(status_code=503, content=body)
+    return body
 
 
 @app.post("/api/admin/retention/run")
@@ -6625,6 +6722,18 @@ def admin_run_retention(body: RetentionRunInput, u=Depends(principal)):
     deleted_orphans = 0
     if not body.dry_run:
         for ok_key in orphan_keys:
+            # Re-check DB reference immediately before deletion to avoid racing concurrent uploads
+            still_referenced = False
+            tid_part = ok_key.split("/", 1)[0]
+            if tid_part.isdigit():
+                with connection(tenant_id=int(tid_part)) as ck:
+                    if ck.execute(
+                        "SELECT 1 FROM evidence_attachments WHERE tenant_id=? AND storage_relpath=?",
+                        (int(tid_part), ok_key),
+                    ).fetchone():
+                        still_referenced = True
+            if still_referenced:
+                continue
             try:
                 if storage.delete_orphan_object(ok_key):
                     deleted_orphans += 1
