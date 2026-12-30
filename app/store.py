@@ -70,6 +70,7 @@ _PG_TABLES_WITH_ID = frozenset({
     "ucev_contradictions",
     "care_plans",
     "fair_evaluations",
+    "fair_opportunity_owners",
     "rise_facilities",
     "rise_reservations",
     "rise_execution_proofs",
@@ -160,6 +161,7 @@ _TENANT_SCOPED_PG_TABLES = (
     "reviewer_coi_declarations", "student_experiences", "mentor_assignments", "workflow_escalations",
     "learning_recommendation_decisions", "intelligence_snapshots",
     "ucev_cacg_nodes", "ucev_cacg_edges", "ucev_contradictions", "care_plans", "fair_evaluations",
+    "fair_opportunity_owners",
     "rise_facilities", "rise_reservations", "rise_execution_proofs",
     "engine_handoff_events", "agent_invocations",
 )

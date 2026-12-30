@@ -32,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EVIDENCE = ROOT / "docs" / "FINAL_RELEASE_GATE_MATRIX.json"
-AUTHORITATIVE_MILESTONES = ("M9", "Batch 7.1")
+AUTHORITATIVE_MILESTONES = ("M9", "Batch 7.1", "Batch 8.1")
 MAX_ALLOWED_AGE_DAYS = 30
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 

@@ -320,7 +320,8 @@ def validate_availability_transition(
         if rc not in UNAVAILABLE_REASON_CODES:
             raise EngineError(f"Invalid unavailable_reason {rc!r}; expected {sorted(UNAVAILABLE_REASON_CODES)}")
         if rc == "SAFETY_HOLD":
-            # Immediate protective safety hold — permitted for authorized roles immediately
+            # Immediate protective safety hold — permitted for authorized roles immediately.
+            # If already under SAFETY_HOLD, preserve the original safety_hold_reporter_id.
             if actor_role not in {"reviewer", "officer", "college_admin"}:
                 raise AuthorizationDeniedError("Unauthorized to trigger facility safety hold.")
             return {
@@ -328,7 +329,11 @@ def validate_availability_transition(
                 "safety_hold_active": True,
                 "unavailable_reason": "SAFETY_HOLD",
                 "new_version": current_version + 1,
-                "protective_hold_triggered": True,
+                "protective_hold_triggered": not currently_held,
+                "safety_hold_reporter_preserved": currently_held,
+                "safety_hold_reporter_id": (
+                    facility.get("safety_hold_reporter_id") if currently_held else int(actor_id)
+                ),
             }
         if actor_role not in {"officer", "college_admin"}:
             raise AuthorizationDeniedError("Only officers or admins can set facility maintenance/admin unavailability.")
@@ -341,6 +346,7 @@ def validate_availability_transition(
         }
 
     # Transition to AVAILABLE
+    reporter = safety_reporter_id if safety_reporter_id is not None else facility.get("safety_hold_reporter_id")
     if currently_held:
         # Independent qualified clearance required! Cannot be reporter or facility creator/operator.
         if actor_role not in {"college_admin", "officer"}:
@@ -348,11 +354,16 @@ def validate_availability_transition(
                 "Lifting a SAFETY_HOLD requires an independent qualified clearance authority.",
                 code="SAFETY_HOLD_CLEARANCE_REQUIRED",
             )
-        reporter = safety_reporter_id if safety_reporter_id is not None else facility.get("safety_hold_reporter_id")
         if reporter is not None and int(actor_id) == int(reporter):
             raise AuthorizationDeniedError(
                 "Safety hold reporter cannot self-clear the safety hold (independent clearance required).",
                 code="SAFETY_HOLD_SELF_CLEAR_FORBIDDEN",
+            )
+        creator = facility.get("created_by")
+        if creator is not None and int(actor_id) == int(creator):
+            raise AuthorizationDeniedError(
+                "Facility creator/operator cannot lift a safety hold on their own facility (independent clearance required).",
+                code="SAFETY_HOLD_CREATOR_CLEAR_FORBIDDEN",
             )
     else:
         if actor_role not in {"officer", "college_admin"}:
@@ -363,6 +374,8 @@ def validate_availability_transition(
         "unavailable_reason": None,
         "new_version": current_version + 1,
         "safety_hold_cleared": currently_held,
+        "safety_hold_reporter_id": reporter,
+        "cleared_by": int(actor_id),
     }
 
 

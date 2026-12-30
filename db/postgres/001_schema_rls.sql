@@ -948,12 +948,32 @@ CREATE TABLE IF NOT EXISTS rise_execution_proofs (
     CHECK (supervisor_id <> learner_id),
     CHECK (actual_end_utc > actual_start_utc),
     UNIQUE (tenant_id, token_digest_sha256),
+    UNIQUE (tenant_id, reservation_id),
     FOREIGN KEY (tenant_id, reservation_id) REFERENCES rise_reservations(tenant_id, id),
     FOREIGN KEY (tenant_id, learner_id) REFERENCES users(tenant_id, id),
     FOREIGN KEY (tenant_id, supervisor_id) REFERENCES users(tenant_id, id)
 );
 CREATE INDEX IF NOT EXISTS idx_rise_proofs_tenant_res
     ON rise_execution_proofs(tenant_id, reservation_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rise_proofs_tenant_reservation
+    ON rise_execution_proofs(tenant_id, reservation_id);
+
+-- Batch 8.1 parity: FAIR recruiter opportunity ownership scoping (NEW-07)
+CREATE TABLE IF NOT EXISTS fair_opportunity_owners (
+    id             BIGSERIAL PRIMARY KEY,
+    tenant_id      BIGINT NOT NULL REFERENCES tenants(id),
+    opportunity_id TEXT NOT NULL,
+    recruiter_id   BIGINT NOT NULL,
+    is_active      BOOLEAN NOT NULL DEFAULT TRUE,
+    created_by     BIGINT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, opportunity_id, recruiter_id),
+    FOREIGN KEY (tenant_id, recruiter_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, created_by) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_fair_opp_owners_tenant_recruiter
+    ON fair_opportunity_owners(tenant_id, recruiter_id, is_active);
 
 CREATE TABLE IF NOT EXISTS engine_handoff_events (
     id                    BIGSERIAL PRIMARY KEY,
@@ -1118,6 +1138,7 @@ BEGIN
         'reviewer_coi_declarations','student_experiences','mentor_assignments','workflow_escalations',
         'learning_recommendation_decisions','intelligence_snapshots',
         'ucev_cacg_nodes','ucev_cacg_edges','ucev_contradictions','care_plans','fair_evaluations',
+        'fair_opportunity_owners',
         'rise_facilities','rise_reservations','rise_execution_proofs',
         'engine_handoff_events','agent_invocations'
     ]
@@ -1157,6 +1178,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     student_experiences, mentor_assignments, workflow_escalations,
     learning_recommendation_decisions,
     ucev_cacg_nodes, ucev_cacg_edges, ucev_contradictions, care_plans,
+    fair_opportunity_owners,
     rise_facilities, rise_reservations, rise_execution_proofs,
     shared_rate_limit_counters
 TO skillgraph_app;

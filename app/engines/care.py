@@ -123,7 +123,12 @@ def pomdp_mastery_step(
     prior_verified_mastery: bool = False,
     tenant_id: int | None = None,
 ) -> dict[str, Any]:
-    """Separate transition and observation models conditional on assistance tier & context (CARE-A / CSM-22)."""
+    """Discrete 4-state per-dimension belief-simplex update conditional on assistance tier (CARE-A / CSM-22).
+
+    Note (NEW-10 / AUD17-19): `context` is echoed as metadata only. Context-conditioned transition
+    and observation likelihoods, persisted cross-turn beliefs, and coupled 5D joint POMDP solvers
+    remain unresolved and deferred while Phase V is LOCKED.
+    """
     if assistance_level not in ASSISTANCE_LEVELS:
         raise EngineError(f"Invalid assistance_level {assistance_level!r}")
     obs = _check_01(observed_score, "observed_score")
@@ -143,6 +148,8 @@ def pomdp_mastery_step(
             "formative_only": True,
             "summative_screening_forbidden": True,
             "context": context,
+            "context_conditioning_status": "UNRESOLVED_DEFERRED_PHASE_V",
+            "coupled_joint_pomdp_implemented": False,
         }
         return make_envelope(
             engine_id="CARE",
@@ -254,6 +261,8 @@ def pomdp_mastery_step(
         "prior_simplices": prior_simplices,
         "belief_simplices": belief_simplices,
         "pomdp_representation": "DISCRETE_4STATE_PER_DIMENSION_SIMPLEX",
+        "context_conditioning_status": "UNRESOLVED_DEFERRED_PHASE_V",
+        "coupled_joint_pomdp_implemented": False,
         "expected_observation_given_assistance": expected_obs,
         "observed_score": obs,
         "observation_likelihood_estimate": obs_likelihood,

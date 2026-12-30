@@ -427,6 +427,41 @@ EXCEPTION WHEN OTHERS THEN
 END
 $$;
 
+-- 2j. Batch 8.1: fair_opportunity_owners two-tenant RLS isolation & rise_execution_proofs UNIQUE(tenant_id, reservation_id)
+DO $$
+DECLARE
+    cnt_fo INTEGER;
+BEGIN
+    PERFORM set_config('app.current_tenant_id', '9101', true);
+    INSERT INTO skillgraph.fair_opportunity_owners (id, tenant_id, opportunity_id, recruiter_id, is_active, created_by)
+    VALUES (9981, 9101, 'opp-rls-a', 9201, TRUE, 9201);
+
+    PERFORM set_config('app.current_tenant_id', '9102', true);
+    SELECT count(*) INTO cnt_fo FROM skillgraph.fair_opportunity_owners WHERE id = 9981;
+    IF cnt_fo <> 0 THEN
+        RAISE EXCEPTION 'TENANT_9102_FAIR_OPP_OWNERS_ISOLATION_FAIL: count=%', cnt_fo;
+    END IF;
+
+    PERFORM set_config('app.current_tenant_id', '9101', true);
+END
+$$;
+
+DO $$
+DECLARE
+    uq_cnt INTEGER;
+BEGIN
+    SELECT count(*) INTO uq_cnt
+    FROM pg_indexes
+    WHERE schemaname = 'skillgraph'
+      AND tablename = 'rise_execution_proofs'
+      AND indexdef ILIKE '%UNIQUE%'
+      AND indexdef ILIKE '%(tenant_id, reservation_id)%';
+    IF uq_cnt < 1 THEN
+        RAISE EXCEPTION 'MISSING_UNIQUE_RISE_PROOFS_TENANT_RESERVATION';
+    END IF;
+END
+$$;
+
 \echo 'SKILLGRAPH_PG_RLS_VERIFY_OK'
 
 ROLLBACK;

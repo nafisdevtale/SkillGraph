@@ -23,7 +23,18 @@ def route_intent(intent_text: str, requested_agent: str | None = None) -> dict[s
             code="UNKNOWN_AGENT_TARGET",
             http_status=422,
         )
-    text = re.sub(r"\s+", " ", (intent_text or "")).lower()
+    text = re.sub(r"\s+", " ", (intent_text or "")).strip().lower()
+    # A7 / predictive / drift / OPE blocking MUST take precedence over A1-A6 keywords
+    if (
+        re.search(r"\ba7\b", text)
+        or re.search(r"\bope\b", text)
+        or any(k in text for k in ("predictive analytics", "predict", "drift", "model card"))
+    ):
+        return {
+            "routed_agent": None,
+            "suggested_purpose": None,
+            "blocked_reason": "A7_MANDATORILY_DISABLED",
+        }
     if any(k in text for k in ("evidence", "upload", "repo", "commit", "artifact", "metadata")):
         return {"routed_agent": "A1", "suggested_purpose": "PARSE_ARTIFACT_METADATA", "blocked_reason": None}
     if any(k in text for k in ("rubric", "uncertainty", "verify", "probe", "bars")):
@@ -36,12 +47,6 @@ def route_intent(intent_text: str, requested_agent: str | None = None) -> dict[s
         return {"routed_agent": "A5", "suggested_purpose": "CONDUCT_MOCK_INTERVIEW_TURN", "blocked_reason": None}
     if any(k in text for k in ("apply", "placement", "fair", "notice", "rpl", "appeal", "disclosure")):
         return {"routed_agent": "A6", "suggested_purpose": "EXPLAIN_FAIR_NOTICE_PLAIN_LANGUAGE", "blocked_reason": None}
-    if any(k in text for k in ("predict", "drift", "ope", "a7", "model card")):
-        return {
-            "routed_agent": None,
-            "suggested_purpose": None,
-            "blocked_reason": "A7_MANDATORILY_DISABLED",
-        }
     return {"routed_agent": "A4", "suggested_purpose": "EXPLAIN_PARETO_TRADEOFF", "blocked_reason": None}
 
 

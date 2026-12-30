@@ -1936,6 +1936,75 @@ def _migration_014_four_engines_rise_and_agent_runtime(c: sqlite3.Connection) ->
     )
 
 
+def _migration_015_batch81_remediation(c: sqlite3.Connection) -> None:
+    """Batch 8.1: enforce unique RISE execution proof per reservation and add FAIR opportunity ownership table."""
+    dups = c.execute(
+        "SELECT tenant_id, reservation_id, COUNT(*) AS n "
+        "FROM rise_execution_proofs "
+        "GROUP BY tenant_id, reservation_id "
+        "HAVING COUNT(*) > 1"
+    ).fetchall()
+    if dups:
+        sample = ", ".join(f"(tenant_id={r[0]}, reservation_id={r[1]}, count={r[2]})" for r in dups[:5])
+        raise RuntimeError(
+            "Migration 015 aborted: duplicate (tenant_id, reservation_id) rows exist in rise_execution_proofs; "
+            f"manual inspection required before enforcing uniqueness. Samples: {sample}"
+        )
+
+    c.executescript(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_rise_proofs_tenant_reservation
+            ON rise_execution_proofs(tenant_id, reservation_id);
+
+        CREATE TABLE IF NOT EXISTS fair_opportunity_owners (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id      INTEGER NOT NULL REFERENCES tenants(id),
+            opportunity_id TEXT NOT NULL,
+            recruiter_id   INTEGER NOT NULL REFERENCES users(id),
+            is_active      INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),
+            created_by     INTEGER NOT NULL REFERENCES users(id),
+            created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            UNIQUE(tenant_id, opportunity_id, recruiter_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_fair_opp_owners_tenant_recruiter
+            ON fair_opportunity_owners(tenant_id, recruiter_id, is_active);
+
+        CREATE TRIGGER IF NOT EXISTS trg_fair_opp_owners_iso_ins
+        BEFORE INSERT ON fair_opportunity_owners
+        BEGIN
+            SELECT RAISE(ABORT, 'TENANT_ISOLATION_VIOLATION')
+            WHERE NOT EXISTS (
+                SELECT 1 FROM users
+                WHERE id = NEW.recruiter_id
+                  AND tenant_id = NEW.tenant_id
+                  AND role = 'recruiter'
+            ) OR NOT EXISTS (
+                SELECT 1 FROM users
+                WHERE id = NEW.created_by
+                  AND tenant_id = NEW.tenant_id
+            );
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_fair_opp_owners_iso_upd
+        BEFORE UPDATE ON fair_opportunity_owners
+        BEGIN
+            SELECT RAISE(ABORT, 'TENANT_ISOLATION_VIOLATION')
+            WHERE NOT EXISTS (
+                SELECT 1 FROM users
+                WHERE id = NEW.recruiter_id
+                  AND tenant_id = NEW.tenant_id
+                  AND role = 'recruiter'
+            ) OR NOT EXISTS (
+                SELECT 1 FROM users
+                WHERE id = NEW.created_by
+                  AND tenant_id = NEW.tenant_id
+            );
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "001_legacy_baseline", _migration_001_legacy_baseline),
     (2, "002_production_hardening_and_triggers", _migration_002_production_hardening),
@@ -1951,6 +2020,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (12, "012_product_intelligence_layer", _migration_012_product_intelligence_layer),
     (13, "013_security_privacy_integrity_remediation", _migration_013_security_privacy_integrity_remediation),
     (14, "014_four_engines_rise_and_agent_runtime", _migration_014_four_engines_rise_and_agent_runtime),
+    (15, "015_batch81_remediation", _migration_015_batch81_remediation),
 ]
 
 

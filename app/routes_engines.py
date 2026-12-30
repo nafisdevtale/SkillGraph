@@ -48,6 +48,38 @@ def _is_unique_error(exc: Exception) -> bool:
     return isinstance(exc, sqlite3.IntegrityError) or name == "UniqueViolation" or "unique" in msg
 
 
+def _is_pg_retryable_lock_error(exc: Exception) -> bool:
+    name = exc.__class__.__name__
+    sqlstate = getattr(exc, "sqlstate", None)
+    return name in {"LockNotAvailable", "DeadlockDetected", "SerializationFailure"} or sqlstate in {
+        "55P03",
+        "40P01",
+        "40001",
+    }
+
+
+def _is_lock_contention(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+    return _is_pg_retryable_lock_error(exc)
+
+
+def _pos_int(val: Any) -> int | None:
+    """Accept exact positive Python int only (rejects bool, float, str)."""
+    if type(val) is int and val >= 1:
+        return val
+    return None
+
+
+def _to_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if type(val) is int:
+        return val != 0
+    return bool(val)
+
+
 # --- Request models ---
 class UcevNodeIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -164,6 +196,12 @@ class FairDisparityIn(BaseModel):
     min_group_size: int = Field(default=3, ge=3)
 
 
+class FairOpportunityOwnerIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recruiter_id: int = Field(ge=1)
+    is_active: bool = True
+
+
 class RiseFacilityIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     facility_code: str = Field(min_length=2, max_length=64)
@@ -241,28 +279,33 @@ def _derive_server_handoff_facts(c: Any, *, tenant_id: int, actor_id: int, subje
     share_rec = bool(urow["share_with_recruiters"])
     gh_consent = bool(urow["github_consent"])
 
-    # Latest explicit consent revocation check in consent_history
-    revoked_rows = c.execute(
-        "SELECT consent_type, granted FROM consent_history WHERE tenant_id=? AND user_id=? ORDER BY id DESC",
+    # Latest explicit consent state in consent_history ordered by timestamp then id DESC (NEW-02)
+    consent_rows = c.execute(
+        "SELECT id, consent_type, granted, recorded_at FROM consent_history "
+        "WHERE tenant_id=? AND user_id=? ORDER BY recorded_at DESC, id DESC",
         (tenant_id, subject_uid),
     ).fetchall()
-    latest_by_type: dict[str, int] = {}
-    for rr in revoked_rows:
+    latest_by_type: dict[str, bool] = {}
+    for rr in consent_rows:
         ctype = str(rr["consent_type"])
         if ctype not in latest_by_type:
-            latest_by_type[ctype] = int(rr["granted"])
+            latest_by_type[ctype] = _to_bool(rr["granted"])
+
+    # Fail closed: require BOTH users table flag AND latest persisted consent_history grant
+    recruiter_share_granted = share_rec and (latest_by_type.get("recruiter_share") is True)
+    github_import_granted = gh_consent and (latest_by_type.get("github_import") is True)
+    recruiter_revoked = latest_by_type.get("recruiter_share") is False
+    github_revoked = latest_by_type.get("github_import") is False
 
     revocation_active = (not is_active) or erased
-    if handoff_id == "HO-05":
-        # Disclosure to FAIR strictly requires explicit share_with_recruiters=True and not revoked
-        consent_active = (not revocation_active) and share_rec and (latest_by_type.get("recruiter_sharing", 1) == 1)
-    elif handoff_id in {"HO-01", "HO-02", "HO-06"}:
-        # Learner workflow handoffs require active non-erased learner and no revoked placement/github consent
+    if handoff_id in {"HO-05", "HO-06"}:
+        consent_active = (not revocation_active) and recruiter_share_granted
+    elif handoff_id == "HO-01":
+        consent_active = (not revocation_active) and github_import_granted
+    elif handoff_id == "HO-02":
         consent_active = (not revocation_active) and (
-            latest_by_type.get("placement_processing", 1) == 1
-        ) and (
-            gh_consent or latest_by_type.get("github", 1) == 1
-        )
+            recruiter_share_granted or github_import_granted
+        ) and not (github_revoked and not recruiter_share_granted) and not (recruiter_revoked and not github_import_granted)
     else:
         consent_active = (not revocation_active)
 
@@ -275,18 +318,75 @@ def _derive_server_handoff_facts(c: Any, *, tenant_id: int, actor_id: int, subje
     ).fetchone()
     coi_cleared = (coi_row is None) and (actor_id != subject_uid or handoff_id in {"HO-01", "HO-02", "HO-06", "HO-07"})
 
-    # Dual-control count for HO-12 derived from distinct authoritative appeal/escalation approvals (fail closed to 0)
+    # Dual-control count for HO-12 derived strictly from persisted audit_events.payload & resolved records (NEW-01)
     dual_control_approvals = 0
     if handoff_id == "HO-12":
-        case_id = payload.get("case_id")
-        if isinstance(case_id, int):
-            approvers = c.execute(
-                "SELECT COUNT(DISTINCT actor_id) FROM audit_events "
-                "WHERE tenant_id=? AND action IN ('appeal.reviewed','escalation.updated','handoff.ho12.approved') "
-                "AND detail_json LIKE ?",
-                (tenant_id, f'%"case_id": {case_id}%'),
+        case_id = _pos_int(payload.get("case_id"))
+        appeal_id = _pos_int(payload.get("appeal_id"))
+        escalation_id = _pos_int(payload.get("escalation_id"))
+
+        valid_appeal_ids: set[int] = set()
+        valid_escalation_ids: set[int] = set()
+
+        for cand_aid in (x for x in (appeal_id, case_id) if x is not None):
+            arow = c.execute(
+                "SELECT id, user_id, state FROM appeals WHERE id=? AND tenant_id=? AND state='resolved'",
+                (cand_aid, tenant_id),
             ).fetchone()
-            dual_control_approvals = int(approvers[0]) if approvers else 0
+            if arow and (subject_uid == actor_id or int(arow["user_id"]) == int(subject_uid)):
+                valid_appeal_ids.add(int(arow["id"]))
+
+        for cand_eid in (x for x in (escalation_id, case_id) if x is not None):
+            erow = c.execute(
+                "SELECT id, status FROM workflow_escalations WHERE id=? AND tenant_id=? AND status='resolved'",
+                (cand_eid, tenant_id),
+            ).fetchone()
+            if erow:
+                valid_escalation_ids.add(int(erow["id"]))
+
+        if valid_appeal_ids or valid_escalation_ids:
+            ev_rows = c.execute(
+                "SELECT actor_id, action, payload FROM audit_events "
+                "WHERE tenant_id=? AND action IN ('appeal.review', 'workflow.escalation_updated') "
+                "ORDER BY id ASC",
+                (tenant_id,),
+            ).fetchall()
+            qualified_approvers: set[int] = set()
+            for evr in ev_rows:
+                ev_payload = _loads(evr["payload"], {})
+                if not isinstance(ev_payload, dict):
+                    continue
+                act = str(evr["action"])
+                matched = False
+                if act == "appeal.review":
+                    ev_aid = _pos_int(ev_payload.get("appeal_id"))
+                    if ev_aid is not None and ev_aid in valid_appeal_ids and ev_payload.get("decision") == "resolved":
+                        matched = True
+                elif act == "workflow.escalation_updated":
+                    ev_eid = _pos_int(ev_payload.get("escalation_id"))
+                    if ev_eid is not None and ev_eid in valid_escalation_ids and ev_payload.get("status") == "resolved":
+                        matched = True
+                if not matched:
+                    continue
+                approver_id = int(evr["actor_id"])
+                if approver_id == int(subject_uid):
+                    continue
+                approver_user = c.execute(
+                    "SELECT id FROM users WHERE id=? AND tenant_id=? AND is_active=? "
+                    "AND erased_at IS NULL AND role IN ('officer','college_admin')",
+                    (approver_id, tenant_id, True),
+                ).fetchone()
+                if not approver_user:
+                    continue
+                approver_coi = c.execute(
+                    "SELECT 1 FROM reviewer_coi_declarations "
+                    "WHERE tenant_id=? AND reviewer_id=? AND student_id=? "
+                    "AND declaration_status IN ('conflict_declared','review_declined') LIMIT 1",
+                    (tenant_id, approver_id, subject_uid),
+                ).fetchone()
+                if approver_coi is None:
+                    qualified_approvers.add(approver_id)
+            dual_control_approvals = len(qualified_approvers)
 
     # Zone E G1-G8 admission & adult-age verification remain fail-closed until DS-01..27 / DPDP registries exist
     return {
@@ -411,24 +511,62 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                     ).fetchone()
                     if coi_hit:
                         raise HTTPException(403, "Active COI declaration blocks verifying assertions for this learner.")
-                    if body.evidence_id is not None:
-                        ev_ok = c.execute(
-                            "SELECT 1 FROM evidence WHERE id=? AND tenant_id=? AND user_id=? AND status='verified'",
-                            (body.evidence_id, u["tenant_id"], owner_uid),
-                        ).fetchone()
-                    else:
-                        ev_ok = c.execute(
-                            "SELECT 1 FROM evidence WHERE tenant_id=? AND user_id=? AND status='verified' LIMIT 1",
-                            (u["tenant_id"], owner_uid),
-                        ).fetchone()
+                    if body.evidence_id is None:
+                        raise HTTPException(
+                            422,
+                            detail={
+                                "code": "UCEV_EVIDENCE_ID_REQUIRED",
+                                "message": "Creating a VERIFIED/ASSERTION/CURRENT_PROFICIENCY node requires an explicit evidence_id.",
+                            },
+                        )
+                    ev_ok = c.execute(
+                        "SELECT id, skill, verified_by, assigned_reviewer_id, status, expires_at FROM evidence "
+                        "WHERE id=? AND tenant_id=? AND user_id=? AND status='verified' "
+                        "AND (expires_at IS NULL OR expires_at > ?)",
+                        (body.evidence_id, u["tenant_id"], owner_uid, now),
+                    ).fetchone()
                     if not ev_ok:
                         raise HTTPException(
                             422,
                             detail={
                                 "code": "UCEV_VERIFIED_EVIDENCE_REQUIRED",
-                                "message": "Creating a VERIFIED/ASSERTION/CURRENT_PROFICIENCY node requires verified backing evidence in DB.",
+                                "message": "Creating a VERIFIED/ASSERTION/CURRENT_PROFICIENCY node requires unexpired verified backing evidence for this learner in this tenant.",
                             },
                         )
+                    ev_skill = str(ev_ok["skill"] or "").strip().casefold()
+                    prop_norm = str(body.property_name or "").strip().casefold()
+                    if not ev_skill or prop_norm in {"", "competency"} or ev_skill != prop_norm:
+                        raise HTTPException(
+                            422,
+                            detail={
+                                "code": "UCEV_EVIDENCE_COMPETENCY_MISMATCH",
+                                "message": "Evidence skill must explicitly match the node property_name (competency) being verified.",
+                            },
+                        )
+                    if u["role"] == "reviewer":
+                        mentor_ok = c.execute(
+                            "SELECT 1 FROM mentor_assignments "
+                            "WHERE tenant_id=? AND mentor_id=? AND student_id=? AND status='active' LIMIT 1",
+                            (u["tenant_id"], u["id"], owner_uid),
+                        ).fetchone()
+                        is_ev_reviewer = (
+                            (ev_ok["verified_by"] is not None and int(ev_ok["verified_by"]) == int(u["id"]))
+                            or (ev_ok["assigned_reviewer_id"] is not None and int(ev_ok["assigned_reviewer_id"]) == int(u["id"]))
+                        )
+                        reassigned_ok = c.execute(
+                            "SELECT 1 FROM reviewer_coi_declarations "
+                            "WHERE tenant_id=? AND target_type='evidence' AND target_id=? "
+                            "AND reassigned_to_reviewer_id=? AND declaration_status='reassigned' LIMIT 1",
+                            (u["tenant_id"], body.evidence_id, u["id"]),
+                        ).fetchone()
+                        if not (mentor_ok or is_ev_reviewer or reassigned_ok):
+                            raise HTTPException(
+                                403,
+                                detail={
+                                    "code": "UCEV_REVIEWER_NOT_ASSIGNED",
+                                    "message": "Reviewer is not assigned to this learner or evidence record.",
+                                },
+                            )
 
                 cur = c.execute(
                     "INSERT INTO ucev_cacg_nodes "
@@ -485,23 +623,28 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
     def ucev_create_edge(body: UcevEdgeIn, u=Depends(principal_dep)):
         role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
-            trow = c.execute(
-                "SELECT user_id FROM ucev_cacg_nodes WHERE tenant_id=? AND node_key=?",
-                (u["tenant_id"], body.target_node_key),
-            ).fetchone()
-            if not trow:
-                raise HTTPException(404, f"Target node_key '{body.target_node_key}' not found in tenant.")
             if u["role"] == "student":
-                if int(trow["user_id"]) != int(u["id"]):
-                    raise HTTPException(403, "Cannot attach provenance edges to another learner's node.")
+                trow = c.execute(
+                    "SELECT user_id FROM ucev_cacg_nodes WHERE tenant_id=? AND node_key=? AND user_id=?",
+                    (u["tenant_id"], body.target_node_key, u["id"]),
+                ).fetchone()
+                if not trow:
+                    raise HTTPException(404, "Referenced node_key not found in your workspace.")
                 dep_keys = {str(dep) for cl in body.dnf_clauses for dep in cl}
                 for dk in dep_keys:
                     drow = c.execute(
-                        "SELECT user_id FROM ucev_cacg_nodes WHERE tenant_id=? AND node_key=?",
-                        (u["tenant_id"], dk),
+                        "SELECT id FROM ucev_cacg_nodes WHERE tenant_id=? AND node_key=? AND user_id=?",
+                        (u["tenant_id"], dk, u["id"]),
                     ).fetchone()
-                    if drow and int(drow["user_id"]) != int(u["id"]):
-                        raise HTTPException(403, "Cannot reference another learner's node in DNF clauses.")
+                    if not drow:
+                        raise HTTPException(404, "Referenced node_key not found in your workspace.")
+            else:
+                trow = c.execute(
+                    "SELECT user_id FROM ucev_cacg_nodes WHERE tenant_id=? AND node_key=?",
+                    (u["tenant_id"], body.target_node_key),
+                ).fetchone()
+                if not trow:
+                    raise HTTPException(404, f"Target node_key '{body.target_node_key}' not found in tenant.")
             cur = c.execute(
                 "INSERT INTO ucev_cacg_edges "
                 "(tenant_id, target_node_key, dnf_clauses_json, role_label, property_name, created_by, created_at) "
@@ -764,7 +907,8 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/care/plans/{plan_id}/decision", tags=["engines"])
     def care_decide_plan(plan_id: int, body: CareDecisionIn, u=Depends(principal_dep)):
-        role_check_fn(u, "student", "officer", "college_admin")
+        # NEW-08: Only the owning student may record ACCEPT/REJECT/DISMISS on their voluntary CARE plan
+        role_check_fn(u, "student")
         with connection() as c:
             row = c.execute(
                 "SELECT id, user_id FROM care_plans WHERE id=? AND tenant_id=?",
@@ -772,7 +916,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
             ).fetchone()
             if not row:
                 raise HTTPException(404, "CARE plan not found.")
-            if u["role"] == "student" and int(row["user_id"]) != int(u["id"]):
+            if int(row["user_id"]) != int(u["id"]):
                 raise HTTPException(403, "Cannot modify another learner's CARE plan.")
             now = utc_now()
             c.execute(
@@ -822,6 +966,10 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
         except EngineError as exc:
             raise _err_to_http(exc)
         p = env["payload"]
+        disclosure = {
+            **disclosure,
+            "consented_requirement_ids_explicit": body.consented_requirement_ids is not None,
+        }
         stored_payload = {**p, "selective_disclosure_view": disclosure}
         disp_status = p["disposition"]["status"]
         with connection() as c:
@@ -842,6 +990,48 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
             log_event(c, u["tenant_id"], u["id"], "fair.evaluation_recorded", {"evaluation_id": eid, "disposition": disp_status})
         return {"evaluation_id": eid, **env, "selective_disclosure": disclosure}
 
+    @app.post("/api/engines/fair/opportunities/{opportunity_id}/owners", tags=["engines"])
+    def fair_set_opportunity_owner(opportunity_id: str, body: FairOpportunityOwnerIn, u=Depends(principal_dep)):
+        """Assign or deactivate server-side recruiter ownership for a FAIR opportunity (NEW-07)."""
+        role_check_fn(u, "officer", "college_admin")
+        opp_id = opportunity_id.strip()
+        if not opp_id:
+            raise HTTPException(422, "opportunity_id is required.")
+        now = utc_now()
+        with connection() as c:
+            rec_row = c.execute(
+                "SELECT id FROM users WHERE id=? AND tenant_id=? AND role='recruiter' AND is_active=? AND erased_at IS NULL",
+                (body.recruiter_id, u["tenant_id"], True),
+            ).fetchone()
+            if not rec_row:
+                raise HTTPException(404, "Active recruiter not found in tenant.")
+            existing = c.execute(
+                "SELECT id FROM fair_opportunity_owners WHERE tenant_id=? AND opportunity_id=? AND recruiter_id=?",
+                (u["tenant_id"], opp_id, body.recruiter_id),
+            ).fetchone()
+            if existing:
+                c.execute(
+                    "UPDATE fair_opportunity_owners SET is_active=?, updated_at=? WHERE id=? AND tenant_id=?",
+                    (bool(body.is_active), now, existing["id"], u["tenant_id"]),
+                )
+                oid = existing["id"]
+            else:
+                cur = c.execute(
+                    "INSERT INTO fair_opportunity_owners "
+                    "(tenant_id, opportunity_id, recruiter_id, is_active, created_by, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (u["tenant_id"], opp_id, body.recruiter_id, bool(body.is_active), u["id"], now, now),
+                )
+                oid = cur.lastrowid
+            log_event(
+                c,
+                u["tenant_id"],
+                u["id"],
+                "fair.opportunity_owner_updated",
+                {"opportunity_id": opp_id, "recruiter_id": body.recruiter_id, "is_active": bool(body.is_active)},
+            )
+        return {"id": oid, "opportunity_id": opp_id, "recruiter_id": body.recruiter_id, "is_active": bool(body.is_active)}
+
     @app.get("/api/engines/fair/evaluations", tags=["engines"])
     def fair_list_evaluations(u=Depends(principal_dep)):
         role_check_fn(u, "student", "reviewer", "officer", "college_admin", "recruiter")
@@ -852,35 +1042,77 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                     (u["tenant_id"], u["id"]),
                 ).fetchall()
             elif u["role"] == "recruiter":
-                # AUD17-03 / AUD17-15: Recruiter ONLY receives consented learners' blind-filtered selective disclosure
+                # AUD17-03 / AUD17-15 / NEW-07: Recruiter ONLY receives consented learners' blind-filtered
+                # selective disclosure for active opportunities explicitly owned by THIS recruiter.
                 rows = c.execute(
-                    "SELECT fe.id, fe.opportunity_id, fe.disposition_status, fe.engine_version, "
+                    "SELECT fe.id, fe.user_id, fe.opportunity_id, fe.disposition_status, fe.engine_version, "
                     "fe.output_digest_sha256, fe.payload_json, fe.created_at "
                     "FROM fair_evaluations fe "
+                    "JOIN fair_opportunity_owners fo "
+                    "  ON fo.tenant_id = fe.tenant_id AND fo.opportunity_id = fe.opportunity_id "
+                    "  AND fo.recruiter_id = ? AND fo.is_active = ? "
                     "JOIN users usr ON usr.id = fe.user_id AND usr.tenant_id = fe.tenant_id "
                     "WHERE fe.tenant_id=? AND usr.share_with_recruiters=? "
                     "AND usr.is_active=? AND usr.erased_at IS NULL "
                     "ORDER BY fe.id DESC LIMIT 50",
-                    (u["tenant_id"], True, True),
+                    (u["id"], True, u["tenant_id"], True, True),
                 ).fetchall()
                 sanitized_out = []
+                revoked_cache: dict[int, bool] = {}
                 for r in rows:
+                    subject_id = int(r["user_id"])
+                    if subject_id not in revoked_cache:
+                        ch_row = c.execute(
+                            "SELECT granted FROM consent_history "
+                            "WHERE tenant_id=? AND user_id=? AND consent_type='recruiter_share' "
+                            "ORDER BY recorded_at DESC, id DESC LIMIT 1",
+                            (u["tenant_id"], subject_id),
+                        ).fetchone()
+                        revoked_cache[subject_id] = bool(ch_row is not None and not _to_bool(ch_row["granted"]))
+                    if revoked_cache[subject_id]:
+                        continue
+
+                    opp_id_str = str(r["opportunity_id"])
+                    job_num = opp_id_str[4:] if opp_id_str.startswith("job-") else opp_id_str
+                    if job_num.isdigit():
+                        jrow = c.execute(
+                            "SELECT state FROM jobs WHERE id=? AND tenant_id=?",
+                            (int(job_num), u["tenant_id"]),
+                        ).fetchone()
+                        if jrow and str(jrow["state"]) in {"closed", "completed"}:
+                            continue
+
                     raw_p = _loads(r["payload_json"], {})
+                    raw_matrix = (raw_p.get("requirement_evaluation") or {}).get("matrix") or []
                     sd = raw_p.get("selective_disclosure_view")
                     if not isinstance(sd, dict):
-                        # Fail closed: if no explicit selective disclosure view exists, re-apply blind mode with empty consent
-                        sd = fair.apply_selective_disclosure(
-                            evaluation_payload=raw_p,
-                            consented_requirement_ids=[],
-                            learner_attributes={},
-                            blind_mode=True,
-                        )
+                        # Fail closed: if no explicit selective disclosure view exists, disclose zero requirement rows
+                        sd = {
+                            "blind_mode": True,
+                            "disclosed_matrix": [],
+                            "withheld_requirements_count": len(raw_matrix),
+                            "visible_attributes": {},
+                            "masked_proxy_and_pii_keys": [],
+                            "disposition": raw_p.get("disposition"),
+                            "human_hiring_decision": None,
+                        }
                     else:
                         # Re-strip any nested protected attributes defensively
                         dropped: set[str] = set()
+                        explicit_req_consent = sd.get("consented_requirement_ids_explicit") is True
+                        disclosed_matrix = (
+                            list(sd.get("disclosed_matrix") or []) if explicit_req_consent else []
+                        )
+                        withheld_count = (
+                            int(sd.get("withheld_requirements_count", 0))
+                            if explicit_req_consent
+                            else len(raw_matrix)
+                        )
                         sd = {
                             **sd,
                             "blind_mode": True,
+                            "disclosed_matrix": disclosed_matrix,
+                            "withheld_requirements_count": withheld_count,
                             "visible_attributes": fair._strip_protected_recursive(sd.get("visible_attributes") or {}, dropped),
                             "human_hiring_decision": None,
                         }
@@ -957,96 +1189,124 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/rise/facilities/{facility_id}/availability", tags=["engines"])
     def rise_update_availability(facility_id: int, body: RiseAvailabilityIn, u=Depends(principal_dep)):
-        with connection() as c:
-            row = c.execute(
-                "SELECT * FROM rise_facilities WHERE id=? AND tenant_id=?",
-                (facility_id, u["tenant_id"]),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "Facility not found.")
-            fac = as_dict(row)
-            try:
-                nxt = rise.validate_availability_transition(
-                    facility=fac,
-                    expected_version=body.expected_version,
-                    target_state=body.availability_state,
-                    reason_code=body.reason_code,
-                    actor_id=u["id"],
-                    actor_role=u["role"],
+        # NEW-03 / NEW-10: Role check BEFORE any facility lookup to prevent existence enumeration
+        role_check_fn(u, "reviewer", "officer", "college_admin")
+        lock_clause = " FOR UPDATE" if is_postgres() else ""
+        try:
+            with connection(immediate=True) as c:
+                row = c.execute(
+                    f"SELECT * FROM rise_facilities WHERE id=? AND tenant_id=?{lock_clause}",
+                    (facility_id, u["tenant_id"]),
+                ).fetchone()
+                if not row:
+                    raise HTTPException(404, "Facility not found.")
+                fac = as_dict(row)
+                try:
+                    nxt = rise.validate_availability_transition(
+                        facility=fac,
+                        expected_version=body.expected_version,
+                        target_state=body.availability_state,
+                        reason_code=body.reason_code,
+                        actor_id=u["id"],
+                        actor_role=u["role"],
+                    )
+                except EngineError as exc:
+                    raise _err_to_http(exc)
+                # Preserve original safety_hold_reporter_id on re-post; clear only when hold lifted
+                if fac.get("safety_hold_active") and nxt["safety_hold_active"]:
+                    reporter_id = fac.get("safety_hold_reporter_id")
+                elif nxt.get("protective_hold_triggered"):
+                    reporter_id = u["id"]
+                else:
+                    reporter_id = None
+                cur = c.execute(
+                    "UPDATE rise_facilities SET availability_state=?, safety_hold_active=?, safety_hold_reporter_id=?, "
+                    "unavailable_reason=?, version=? WHERE id=? AND tenant_id=? AND version=?",
+                    (
+                        nxt["availability_state"],
+                        bool(nxt["safety_hold_active"]),
+                        reporter_id,
+                        nxt["unavailable_reason"],
+                        nxt["new_version"],
+                        facility_id,
+                        u["tenant_id"],
+                        body.expected_version,
+                    ),
                 )
-            except EngineError as exc:
-                raise _err_to_http(exc)
-            reporter_id = u["id"] if nxt.get("protective_hold_triggered") else (None if not nxt["safety_hold_active"] else fac.get("safety_hold_reporter_id"))
-            cur = c.execute(
-                "UPDATE rise_facilities SET availability_state=?, safety_hold_active=?, safety_hold_reporter_id=?, "
-                "unavailable_reason=?, version=? WHERE id=? AND tenant_id=? AND version=?",
-                (
-                    nxt["availability_state"],
-                    bool(nxt["safety_hold_active"]),
-                    reporter_id,
-                    nxt["unavailable_reason"],
-                    nxt["new_version"],
-                    facility_id,
-                    u["tenant_id"],
-                    body.expected_version,
-                ),
-            )
-            if cur.rowcount == 0:
-                raise HTTPException(409, "Concurrent update conflict on facility availability.")
-            log_event(c, u["tenant_id"], u["id"], "rise.facility_availability_updated", {"facility_id": facility_id, **nxt})
+                if cur.rowcount == 0:
+                    raise HTTPException(409, "Concurrent update conflict on facility availability.")
+                audit_detail = {
+                    "facility_id": facility_id,
+                    **nxt,
+                    "safety_hold_reporter_id": (
+                        fac.get("safety_hold_reporter_id") if nxt.get("safety_hold_cleared") else reporter_id
+                    ),
+                    "actor_id": u["id"],
+                }
+                log_event(c, u["tenant_id"], u["id"], "rise.facility_availability_updated", audit_detail)
+        except Exception as exc:
+            if _is_lock_contention(exc):
+                raise HTTPException(409, detail={"code": "RISE_RESERVATION_CONTENTION", "message": "Concurrent facility lock contention; retry."})
+            raise
         return {"facility_id": facility_id, **nxt}
 
     @app.post("/api/engines/rise/facilities/{facility_id}/capacity", tags=["engines"])
     def rise_update_capacity(facility_id: int, body: RiseCapacityIn, u=Depends(principal_dep)):
         role_check_fn(u, "officer", "college_admin")
-        with connection() as c:
-            row = c.execute(
-                "SELECT * FROM rise_facilities WHERE id=? AND tenant_id=?",
-                (facility_id, u["tenant_id"]),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "Facility not found.")
-            fac = as_dict(row)
-            res_rows = [
-                as_dict(r)
-                for r in c.execute(
-                    "SELECT * FROM rise_reservations WHERE facility_id=? AND tenant_id=?",
+        lock_clause = " FOR UPDATE" if is_postgres() else ""
+        try:
+            with connection(immediate=True) as c:
+                row = c.execute(
+                    f"SELECT * FROM rise_facilities WHERE id=? AND tenant_id=?{lock_clause}",
                     (facility_id, u["tenant_id"]),
-                ).fetchall()
-            ]
-            try:
-                rec = rise.reconcile_capacity_reduction(
-                    facility=fac,
-                    expected_version=body.expected_version,
-                    new_capacity=body.new_capacity,
-                    reservations=res_rows,
+                ).fetchone()
+                if not row:
+                    raise HTTPException(404, "Facility not found.")
+                fac = as_dict(row)
+                res_rows = [
+                    as_dict(r)
+                    for r in c.execute(
+                        f"SELECT * FROM rise_reservations WHERE facility_id=? AND tenant_id=?{lock_clause}",
+                        (facility_id, u["tenant_id"]),
+                    ).fetchall()
+                ]
+                try:
+                    rec = rise.reconcile_capacity_reduction(
+                        facility=fac,
+                        expected_version=body.expected_version,
+                        new_capacity=body.new_capacity,
+                        reservations=res_rows,
+                    )
+                except EngineError as exc:
+                    raise _err_to_http(exc)
+                cur = c.execute(
+                    "UPDATE rise_facilities SET capacity=?, version=? WHERE id=? AND tenant_id=? AND version=?",
+                    (body.new_capacity, rec["new_version"], facility_id, u["tenant_id"], body.expected_version),
                 )
-            except EngineError as exc:
-                raise _err_to_http(exc)
-            cur = c.execute(
-                "UPDATE rise_facilities SET capacity=?, version=? WHERE id=? AND tenant_id=? AND version=?",
-                (body.new_capacity, rec["new_version"], facility_id, u["tenant_id"], body.expected_version),
-            )
-            if cur.rowcount == 0:
-                raise HTTPException(409, "Concurrent update conflict on facility capacity.")
-            now = utc_now()
-            for item in rec["cancelled_reservations"]:
-                c.execute(
-                    "UPDATE rise_reservations SET status='CANCELLED', reason_code='CAPACITY_REDUCTION', "
-                    "version=version+1, updated_at=? WHERE id=? AND tenant_id=?",
-                    (now, item["reservation_id"], u["tenant_id"]),
-                )
-                c.execute(
-                    "INSERT INTO engine_handoff_events "
-                    "(tenant_id, actor_id, handoff_id, contract_version, idempotency_key, status, payload_digest_sha256, projection_json, created_at) "
-                    "VALUES (?, ?, 'HO-03', 'v1.0', ?, 'EMITTED', ?, ?, ?)",
-                    (
-                        u["tenant_id"], u["id"],
-                        f"cap-cancel-{facility_id}-{item['reservation_id']}-v{rec['new_version']}",
-                        canonical_digest_sha256(item), json.dumps(item), now,
-                    ),
-                )
-            log_event(c, u["tenant_id"], u["id"], "rise.capacity_reconciled", rec)
+                if cur.rowcount == 0:
+                    raise HTTPException(409, "Concurrent update conflict on facility capacity.")
+                now = utc_now()
+                for item in rec["cancelled_reservations"]:
+                    c.execute(
+                        "UPDATE rise_reservations SET status='CANCELLED', reason_code='CAPACITY_REDUCTION', "
+                        "version=version+1, updated_at=? WHERE id=? AND tenant_id=?",
+                        (now, item["reservation_id"], u["tenant_id"]),
+                    )
+                    c.execute(
+                        "INSERT INTO engine_handoff_events "
+                        "(tenant_id, actor_id, handoff_id, contract_version, idempotency_key, status, payload_digest_sha256, projection_json, created_at) "
+                        "VALUES (?, ?, 'HO-03', 'v1.0', ?, 'EMITTED', ?, ?, ?)",
+                        (
+                            u["tenant_id"], u["id"],
+                            f"cap-cancel-{facility_id}-{item['reservation_id']}-v{rec['new_version']}",
+                            canonical_digest_sha256(item), json.dumps(item), now,
+                        ),
+                    )
+                log_event(c, u["tenant_id"], u["id"], "rise.capacity_reconciled", rec)
+        except Exception as exc:
+            if _is_lock_contention(exc):
+                raise HTTPException(409, detail={"code": "RISE_RESERVATION_CONTENTION", "message": "Concurrent capacity lock contention; retry."})
+            raise
         return rec
 
     @app.post("/api/engines/rise/reservations", tags=["engines"])
@@ -1067,9 +1327,16 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
         except EngineError as exc:
             raise _err_to_http(exc)
 
-        # AUD17-04: Serialize concurrent bookings per facility via BEGIN IMMEDIATE (SQLite) & FOR UPDATE (PostgreSQL)
+        # AUD17-04 / NEW-05: Lock facility FIRST (consistent lock ordering), THEN check idempotency & capacity
+        lock_clause = " FOR UPDATE" if is_postgres() else ""
         try:
             with connection(immediate=True) as c:
+                frow = c.execute(
+                    f"SELECT * FROM rise_facilities WHERE id=? AND tenant_id=?{lock_clause}",
+                    (body.facility_id, u["tenant_id"]),
+                ).fetchone()
+                if not frow:
+                    raise HTTPException(404, "Facility not found.")
                 existing = c.execute(
                     "SELECT * FROM rise_reservations WHERE tenant_id=? AND idempotency_digest=?",
                     (u["tenant_id"], digest),
@@ -1077,13 +1344,6 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                 if existing:
                     return {"idempotent_replay": True, "reservation": as_dict(existing)}
 
-                lock_clause = " FOR UPDATE" if is_postgres() else ""
-                frow = c.execute(
-                    f"SELECT * FROM rise_facilities WHERE id=? AND tenant_id=?{lock_clause}",
-                    (body.facility_id, u["tenant_id"]),
-                ).fetchone()
-                if not frow:
-                    raise HTTPException(404, "Facility not found.")
                 fac = as_dict(frow)
                 res_rows = [
                     as_dict(r)
@@ -1120,8 +1380,17 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                 )
                 rid = cur.lastrowid
                 log_event(c, u["tenant_id"], u["id"], "rise.reservation_held", {"reservation_id": rid, "facility_id": body.facility_id})
-        except sqlite3.OperationalError as exc:
-            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+        except Exception as exc:
+            if _is_unique_error(exc):
+                with connection() as c_replay:
+                    existing = c_replay.execute(
+                        "SELECT * FROM rise_reservations WHERE tenant_id=? AND idempotency_digest=?",
+                        (u["tenant_id"], digest),
+                    ).fetchone()
+                    if existing:
+                        return {"idempotent_replay": True, "reservation": as_dict(existing)}
+                raise HTTPException(409, detail={"code": "RISE_RESERVATION_CONFLICT", "message": "Duplicate reservation constraint conflict."})
+            if _is_lock_contention(exc):
                 raise HTTPException(409, detail={"code": "RISE_RESERVATION_CONTENTION", "message": "Concurrent reservation lock contention; retry."})
             raise
         return {"idempotent_replay": False, "reservation_id": rid, "status": "HELD", "expires_at_utc": exp, "version": 1, "capacity_check": check}
@@ -1145,106 +1414,173 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
     @app.post("/api/engines/rise/reservations/{reservation_id}/transition", tags=["engines"])
     def rise_transition_reservation(reservation_id: int, body: RiseTransitionIn, u=Depends(principal_dep)):
         role_check_fn(u, "student", "reviewer", "officer", "college_admin")
-        with connection() as c:
-            row = c.execute(
-                "SELECT * FROM rise_reservations WHERE id=? AND tenant_id=?",
-                (reservation_id, u["tenant_id"]),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "Reservation not found.")
-            res = as_dict(row)
-            if u["role"] == "student" and int(res["learner_id"]) != int(u["id"]):
-                raise HTTPException(403, "Cannot transition another learner's reservation.")
-            try:
-                nxt = rise.validate_reservation_transition(
-                    reservation=res,
-                    expected_version=body.expected_version,
-                    target_status=body.target_status,
-                    reason_code=body.reason_code,
+        lock_clause = " FOR UPDATE" if is_postgres() else ""
+        try:
+            with connection(immediate=True) as c:
+                # NEW-04: Lock parent rise_facilities FIRST (same order as create/capacity/availability) to prevent deadlocks & TOCTOU
+                frow = c.execute(
+                    "SELECT f.* FROM rise_facilities f "
+                    "WHERE f.tenant_id=? AND f.id = ("
+                    "  SELECT r.facility_id FROM rise_reservations r WHERE r.id=? AND r.tenant_id=?"
+                    f"){lock_clause}",
+                    (u["tenant_id"], reservation_id, u["tenant_id"]),
+                ).fetchone()
+                row = c.execute(
+                    f"SELECT * FROM rise_reservations WHERE id=? AND tenant_id=?{lock_clause}",
+                    (reservation_id, u["tenant_id"]),
+                ).fetchone()
+                if not row or not frow:
+                    raise HTTPException(404, "Reservation not found.")
+                res = as_dict(row)
+                fac = as_dict(frow)
+                if u["role"] == "student" and int(res["learner_id"]) != int(u["id"]):
+                    raise HTTPException(403, "Cannot transition another learner's reservation.")
+                if str(res["status"]).upper() == "HELD" and body.target_status == "CONFIRMED_RESERVED":
+                    if (
+                        str(fac.get("availability_state", "")).upper() != "AVAILABLE"
+                        or bool(fac.get("safety_hold_active"))
+                        or str(fac.get("partner_vetting_status", "")).upper() != "ACTIVE_VETTED"
+                    ):
+                        raise HTTPException(
+                            409,
+                            detail={
+                                "code": "FACILITY_UNAVAILABLE",
+                                "message": f"Cannot confirm reservation while facility is UNAVAILABLE or under SAFETY_HOLD ({fac.get('unavailable_reason') or 'SAFETY_HOLD'}).",
+                            },
+                        )
+                try:
+                    nxt = rise.validate_reservation_transition(
+                        reservation=res,
+                        expected_version=body.expected_version,
+                        target_status=body.target_status,
+                        reason_code=body.reason_code,
+                    )
+                except EngineError as exc:
+                    raise _err_to_http(exc)
+                now = utc_now()
+                cur = c.execute(
+                    "UPDATE rise_reservations SET status=?, reason_code=?, version=?, updated_at=? "
+                    "WHERE id=? AND tenant_id=? AND version=?",
+                    (nxt["new_status"], nxt["reason_code"], nxt["new_version"], now, reservation_id, u["tenant_id"], body.expected_version),
                 )
-            except EngineError as exc:
-                raise _err_to_http(exc)
-            now = utc_now()
-            cur = c.execute(
-                "UPDATE rise_reservations SET status=?, reason_code=?, version=?, updated_at=? "
-                "WHERE id=? AND tenant_id=? AND version=?",
-                (nxt["new_status"], nxt["reason_code"], nxt["new_version"], now, reservation_id, u["tenant_id"], body.expected_version),
-            )
-            if cur.rowcount == 0:
-                raise HTTPException(409, "Concurrent reservation update conflict.")
-            if nxt["emit_ho03"]:
-                proj = {"reservation_id": reservation_id, "status": nxt["new_status"], "reason_code": nxt["reason_code"]}
-                c.execute(
-                    "INSERT INTO engine_handoff_events "
-                    "(tenant_id, actor_id, handoff_id, contract_version, idempotency_key, status, payload_digest_sha256, projection_json, created_at) "
-                    "VALUES (?, ?, 'HO-03', 'v1.0', ?, 'EMITTED', ?, ?, ?)",
-                    (
-                        u["tenant_id"], u["id"],
-                        f"res-{reservation_id}-v{nxt['new_version']}",
-                        canonical_digest_sha256(proj), json.dumps(proj), now,
-                    ),
-                )
-            log_event(c, u["tenant_id"], u["id"], "rise.reservation_transitioned", {"reservation_id": reservation_id, **nxt})
+                if cur.rowcount == 0:
+                    raise HTTPException(409, "Concurrent reservation update conflict.")
+                if nxt["emit_ho03"]:
+                    proj = {"reservation_id": reservation_id, "status": nxt["new_status"], "reason_code": nxt["reason_code"]}
+                    c.execute(
+                        "INSERT INTO engine_handoff_events "
+                        "(tenant_id, actor_id, handoff_id, contract_version, idempotency_key, status, payload_digest_sha256, projection_json, created_at) "
+                        "VALUES (?, ?, 'HO-03', 'v1.0', ?, 'EMITTED', ?, ?, ?)",
+                        (
+                            u["tenant_id"], u["id"],
+                            f"res-{reservation_id}-v{nxt['new_version']}",
+                            canonical_digest_sha256(proj), json.dumps(proj), now,
+                        ),
+                    )
+                log_event(c, u["tenant_id"], u["id"], "rise.reservation_transitioned", {"reservation_id": reservation_id, **nxt})
+        except Exception as exc:
+            if _is_lock_contention(exc):
+                raise HTTPException(409, detail={"code": "RISE_RESERVATION_CONTENTION", "message": "Concurrent reservation lock contention; retry."})
+            raise
         return {"reservation_id": reservation_id, **nxt}
 
     @app.post("/api/engines/rise/reservations/{reservation_id}/execution-proof", tags=["engines"])
     def rise_submit_execution_proof(reservation_id: int, body: RiseExecutionProofIn, u=Depends(principal_dep)):
         role_check_fn(u, "reviewer", "officer", "college_admin")
-        with connection() as c:
-            row = c.execute(
-                "SELECT * FROM rise_reservations WHERE id=? AND tenant_id=?",
-                (reservation_id, u["tenant_id"]),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "Reservation not found.")
-            res = as_dict(row)
-            tok = body.token_digest_sha256.strip().lower()
-            used = c.execute(
-                "SELECT 1 FROM rise_execution_proofs WHERE tenant_id=? AND token_digest_sha256=?",
-                (u["tenant_id"], tok),
-            ).fetchone() is not None
-            try:
-                env = rise.verify_execution_proof(
-                    reservation=res,
-                    learner_id=int(res["learner_id"]),
-                    supervisor_id=int(u["id"]),
-                    supervisor_role=u["role"],
-                    actual_start_utc=body.actual_start_utc,
-                    actual_end_utc=body.actual_end_utc,
-                    token_digest_sha256=tok,
-                    nda_safe_feedback=body.nda_safe_feedback,
-                    token_already_used=used,
-                    tenant_id=u["tenant_id"],
+        lock_clause = " FOR UPDATE" if is_postgres() else ""
+        try:
+            with connection(immediate=True) as c:
+                row = c.execute(
+                    f"SELECT * FROM rise_reservations WHERE id=? AND tenant_id=?{lock_clause}",
+                    (reservation_id, u["tenant_id"]),
+                ).fetchone()
+                if not row:
+                    raise HTTPException(404, "Reservation not found.")
+                res = as_dict(row)
+                tok = body.token_digest_sha256.strip().lower()
+                used = c.execute(
+                    "SELECT 1 FROM rise_execution_proofs WHERE tenant_id=? AND token_digest_sha256=?",
+                    (u["tenant_id"], tok),
+                ).fetchone() is not None
+                existing_proof = c.execute(
+                    "SELECT 1 FROM rise_execution_proofs WHERE tenant_id=? AND reservation_id=?",
+                    (u["tenant_id"], reservation_id),
+                ).fetchone()
+                if existing_proof is not None:
+                    raise HTTPException(
+                        409,
+                        detail={
+                            "code": "EXECUTION_PROOF_ALREADY_RECORDED",
+                            "message": "An execution proof already exists for this reservation.",
+                        },
+                    )
+                try:
+                    env = rise.verify_execution_proof(
+                        reservation=res,
+                        learner_id=int(res["learner_id"]),
+                        supervisor_id=int(u["id"]),
+                        supervisor_role=u["role"],
+                        actual_start_utc=body.actual_start_utc,
+                        actual_end_utc=body.actual_end_utc,
+                        token_digest_sha256=tok,
+                        nda_safe_feedback=body.nda_safe_feedback,
+                        token_already_used=used,
+                        tenant_id=u["tenant_id"],
+                    )
+                except EngineError as exc:
+                    raise _err_to_http(exc)
+                now = utc_now()
+                expected_res_ver = int(res["version"])
+                try:
+                    cur = c.execute(
+                        "INSERT INTO rise_execution_proofs "
+                        "(tenant_id, reservation_id, learner_id, supervisor_id, token_digest_sha256, "
+                        "actual_start_utc, actual_end_utc, nda_safe_feedback, csm13_state, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'TOKEN_BURNED_VERIFIED', ?)",
+                        (
+                            u["tenant_id"], reservation_id, res["learner_id"], u["id"], tok,
+                            env["payload"]["actual_start_utc"], env["payload"]["actual_end_utc"],
+                            body.nda_safe_feedback.strip(), now,
+                        ),
+                    )
+                except Exception as exc:
+                    if _is_unique_error(exc):
+                        raise HTTPException(
+                            409,
+                            detail={
+                                "code": "EXECUTION_PROOF_ALREADY_RECORDED_OR_TOKEN_USED",
+                                "message": "Duplicate execution proof for reservation or token already used.",
+                            },
+                        )
+                    raise
+                pid = cur.lastrowid
+                upd = c.execute(
+                    "UPDATE rise_reservations SET status='CONSUMED', version=version+1, updated_at=? "
+                    "WHERE id=? AND tenant_id=? AND status='CONFIRMED_RESERVED' AND version=?",
+                    (now, reservation_id, u["tenant_id"], expected_res_ver),
                 )
-            except EngineError as exc:
-                raise _err_to_http(exc)
-            now = utc_now()
-            cur = c.execute(
-                "INSERT INTO rise_execution_proofs "
-                "(tenant_id, reservation_id, learner_id, supervisor_id, token_digest_sha256, "
-                "actual_start_utc, actual_end_utc, nda_safe_feedback, csm13_state, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'TOKEN_BURNED_VERIFIED', ?)",
-                (
-                    u["tenant_id"], reservation_id, res["learner_id"], u["id"], tok,
-                    env["payload"]["actual_start_utc"], env["payload"]["actual_end_utc"],
-                    body.nda_safe_feedback.strip(), now,
-                ),
-            )
-            pid = cur.lastrowid
-            c.execute(
-                "UPDATE rise_reservations SET status='CONSUMED', version=version+1, updated_at=? WHERE id=? AND tenant_id=?",
-                (now, reservation_id, u["tenant_id"]),
-            )
-            c.execute(
-                "INSERT INTO engine_handoff_events "
-                "(tenant_id, actor_id, handoff_id, contract_version, idempotency_key, status, payload_digest_sha256, projection_json, created_at) "
-                "VALUES (?, ?, 'HO-04', 'v1.0', ?, 'EMITTED', ?, ?, ?)",
-                (
-                    u["tenant_id"], u["id"], f"proof-{pid}-{tok[:16]}",
-                    env["output_digest_sha256"], json.dumps(env["payload"]), now,
-                ),
-            )
-            log_event(c, u["tenant_id"], u["id"], "rise.execution_proof_verified", {"proof_id": pid, "reservation_id": reservation_id})
+                if upd.rowcount != 1:
+                    raise HTTPException(
+                        409,
+                        detail={
+                            "code": "RESERVATION_STATE_CONFLICT",
+                            "message": "Reservation state or version changed concurrently.",
+                        },
+                    )
+                c.execute(
+                    "INSERT INTO engine_handoff_events "
+                    "(tenant_id, actor_id, handoff_id, contract_version, idempotency_key, status, payload_digest_sha256, projection_json, created_at) "
+                    "VALUES (?, ?, 'HO-04', 'v1.0', ?, 'EMITTED', ?, ?, ?)",
+                    (
+                        u["tenant_id"], u["id"], f"proof-{pid}-{tok[:16]}",
+                        env["output_digest_sha256"], json.dumps(env["payload"]), now,
+                    ),
+                )
+                log_event(c, u["tenant_id"], u["id"], "rise.execution_proof_verified", {"proof_id": pid, "reservation_id": reservation_id})
+        except Exception as exc:
+            if _is_lock_contention(exc):
+                raise HTTPException(409, detail={"code": "RISE_RESERVATION_CONTENTION", "message": "Concurrent reservation lock contention; retry."})
+            raise
         return {"proof_id": pid, **env}
 
     # ==================== CROSS-ENGINE HANDOFFS (HO-01..HO-12) ====================

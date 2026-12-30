@@ -586,6 +586,7 @@ def test_migration_009_upgrade_from_008_preserves_existing_rows():
             "012_product_intelligence_layer",
             "013_security_privacy_integrity_remediation",
             "014_four_engines_rise_and_agent_runtime",
+            "015_batch81_remediation",
         ]
         job_row = conn.execute("SELECT rule_version, row_version FROM jobs WHERE id=1").fetchone()
         assert job_row["rule_version"] == 3
