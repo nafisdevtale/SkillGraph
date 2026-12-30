@@ -1681,6 +1681,261 @@ def _migration_013_security_privacy_integrity_remediation(c: sqlite3.Connection)
     )
 
 
+def _migration_014_four_engines_rise_and_agent_runtime(c: sqlite3.Connection) -> None:
+    """Add tables for UCEV CACG/contradictions, CARE plans, FAIR evaluations,
+    RISE facilities/reservations/execution proofs, cross-engine handoff events,
+    and metadata-only agent invocations (CSM-26).
+    """
+    c.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ucev_cacg_nodes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            user_id INTEGER REFERENCES users(id),
+            node_key TEXT NOT NULL,
+            node_type TEXT NOT NULL CHECK (node_type IN (
+                'EVIDENCE','ACTIVITY','IDENTITY','REVISION','ARTIFACT',
+                'TEST','ASSESSMENT','COMPETENCY','ASSERTION'
+            )),
+            record_kind TEXT NOT NULL DEFAULT 'GENERAL' CHECK (record_kind IN (
+                'HISTORICAL_CONTRIBUTION','CURRENT_PROFICIENCY','GENERAL'
+            )),
+            status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN (
+                'ACTIVE','VALID','SUBMITTED','OBSERVED','ASSESSED',
+                'VERIFIED','DISPUTED','REVOKED','INVALIDATED','EXPIRED','TOMBSTONED'
+            )),
+            role_label TEXT NOT NULL DEFAULT 'EVIDENCE',
+            property_name TEXT NOT NULL DEFAULT 'competency',
+            version INTEGER NOT NULL DEFAULT 1,
+            proficiency_level TEXT CHECK (proficiency_level IS NULL OR proficiency_level IN ('L1','L2','L3','L4','L5')),
+            currency_state TEXT NOT NULL DEFAULT 'CURRENCY_UNKNOWN' CHECK (currency_state IN (
+                'CURRENT','CURRENCY_UNKNOWN','DELTA_UPDATE_REQUIRED',
+                'REFRESH_RECOMMENDED','REVERIFICATION_REQUIRED'
+            )),
+            trust_json TEXT NOT NULL DEFAULT '{}',
+            uncertainty_6d_json TEXT NOT NULL DEFAULT '{}',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_by INTEGER NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            UNIQUE(tenant_id, node_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ucev_nodes_tenant_type
+            ON ucev_cacg_nodes(tenant_id, node_type, id);
+
+        CREATE TABLE IF NOT EXISTS ucev_cacg_edges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            target_node_key TEXT NOT NULL,
+            dnf_clauses_json TEXT NOT NULL DEFAULT '[]',
+            role_label TEXT NOT NULL DEFAULT 'SUPPORTS',
+            property_name TEXT NOT NULL DEFAULT 'competency',
+            version INTEGER NOT NULL DEFAULT 1,
+            created_by INTEGER NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_ucev_edges_tenant_target
+            ON ucev_cacg_edges(tenant_id, target_node_key);
+
+        CREATE TABLE IF NOT EXISTS ucev_contradictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            competency_id TEXT NOT NULL,
+            assertion_ids_json TEXT NOT NULL DEFAULT '[]',
+            summary TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','RESOLVED','DISMISSED')),
+            resolution_note TEXT,
+            resolved_by INTEGER REFERENCES users(id),
+            resolved_at TEXT,
+            version INTEGER NOT NULL DEFAULT 1,
+            created_by INTEGER NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_ucev_contradictions_tenant_status
+            ON ucev_contradictions(tenant_id, status, id);
+
+        CREATE TABLE IF NOT EXISTS care_plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            planning_status TEXT NOT NULL CHECK (planning_status IN (
+                'FEASIBLE','INFEASIBLE','MISSING_INPUTS','TIMEOUT','UNCONFIRMED_RESOURCE'
+            )),
+            decision_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (decision_status IN (
+                'PENDING','ACCEPT','REJECT','DISMISS'
+            )),
+            engine_version TEXT NOT NULL,
+            input_digest_sha256 TEXT NOT NULL,
+            output_digest_sha256 TEXT NOT NULL,
+            frontier_7d_json TEXT NOT NULL DEFAULT '[]',
+            frontier_5d_json TEXT NOT NULL DEFAULT '[]',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            decided_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_care_plans_tenant_user
+            ON care_plans(tenant_id, user_id, id);
+
+        CREATE TABLE IF NOT EXISTS fair_evaluations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            actor_id INTEGER NOT NULL REFERENCES users(id),
+            opportunity_id TEXT NOT NULL,
+            disposition_status TEXT NOT NULL CHECK (disposition_status IN (
+                'ELIGIBLE_SHORTLIST','ROUTE_ALT_ASSESSMENT','PENDING_STATUTORY_VERIFY',
+                'HOLD_DISPUTE_ADJUDICATION','HOLD_TEMP_OUTAGE','REJECT_UNMET_HARD'
+            )),
+            blind_mode INTEGER NOT NULL DEFAULT 1,
+            engine_version TEXT NOT NULL,
+            input_digest_sha256 TEXT NOT NULL,
+            output_digest_sha256 TEXT NOT NULL,
+            matrix_json TEXT NOT NULL DEFAULT '[]',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_fair_evals_tenant_user
+            ON fair_evaluations(tenant_id, user_id, id);
+
+        CREATE TRIGGER IF NOT EXISTS trg_fair_evals_no_update
+        BEFORE UPDATE ON fair_evaluations
+        BEGIN
+            SELECT RAISE(ABORT, 'AUDIT_LOG_IMMUTABLE');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_fair_evals_no_delete
+        BEFORE DELETE ON fair_evaluations
+        BEGIN
+            SELECT RAISE(ABORT, 'AUDIT_LOG_IMMUTABLE');
+        END;
+
+        CREATE TABLE IF NOT EXISTS rise_facilities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            facility_code TEXT NOT NULL,
+            name TEXT NOT NULL,
+            cluster_region TEXT NOT NULL DEFAULT 'IN-DEFAULT',
+            partner_name TEXT NOT NULL DEFAULT 'Institutional Partner',
+            partner_vetting_status TEXT NOT NULL DEFAULT 'ACTIVE_VETTED' CHECK (partner_vetting_status IN (
+                'APPLIED_PENDING_VETTING','ACTIVE_VETTED','RESTRICTED_BY_SANCTION',
+                'SUSPENDED_IMMEDIATE','EXIT_SUCCESSION_IN_PROGRESS','TERMINATED_EXITED'
+            )),
+            capacity INTEGER NOT NULL CHECK (capacity >= 0),
+            availability_state TEXT NOT NULL DEFAULT 'AVAILABLE' CHECK (availability_state IN ('AVAILABLE','UNAVAILABLE')),
+            safety_hold_active INTEGER NOT NULL DEFAULT 0 CHECK (safety_hold_active IN (0,1)),
+            safety_hold_reporter_id INTEGER REFERENCES users(id),
+            unavailable_reason TEXT,
+            version INTEGER NOT NULL DEFAULT 1,
+            created_by INTEGER NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            UNIQUE(tenant_id, facility_code)
+        );
+        CREATE INDEX IF NOT EXISTS idx_rise_facilities_tenant_state
+            ON rise_facilities(tenant_id, availability_state, id);
+
+        CREATE TABLE IF NOT EXISTS rise_reservations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            facility_id INTEGER NOT NULL REFERENCES rise_facilities(id),
+            learner_id INTEGER NOT NULL REFERENCES users(id),
+            start_utc TEXT NOT NULL,
+            end_utc TEXT NOT NULL,
+            seats INTEGER NOT NULL DEFAULT 1 CHECK (seats >= 1),
+            status TEXT NOT NULL DEFAULT 'HELD' CHECK (status IN (
+                'HELD','CONFIRMED_RESERVED','CONSUMED','EXPIRED','CANCELLED'
+            )),
+            reason_code TEXT,
+            ttl_seconds INTEGER NOT NULL DEFAULT 900 CHECK (ttl_seconds > 0),
+            expires_at_utc TEXT NOT NULL,
+            idempotency_digest TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            UNIQUE(tenant_id, idempotency_digest)
+        );
+        CREATE INDEX IF NOT EXISTS idx_rise_reservations_facility_window
+            ON rise_reservations(tenant_id, facility_id, status, start_utc, end_utc);
+
+        CREATE TABLE IF NOT EXISTS rise_execution_proofs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            reservation_id INTEGER NOT NULL REFERENCES rise_reservations(id),
+            learner_id INTEGER NOT NULL REFERENCES users(id),
+            supervisor_id INTEGER NOT NULL REFERENCES users(id),
+            token_digest_sha256 TEXT NOT NULL,
+            actual_start_utc TEXT NOT NULL,
+            actual_end_utc TEXT NOT NULL,
+            nda_safe_feedback TEXT NOT NULL DEFAULT '',
+            csm13_state TEXT NOT NULL DEFAULT 'TOKEN_BURNED_VERIFIED',
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            CHECK (supervisor_id <> learner_id),
+            UNIQUE(tenant_id, token_digest_sha256)
+        );
+        CREATE INDEX IF NOT EXISTS idx_rise_proofs_tenant_res
+            ON rise_execution_proofs(tenant_id, reservation_id);
+
+        CREATE TABLE IF NOT EXISTS engine_handoff_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            actor_id INTEGER NOT NULL REFERENCES users(id),
+            handoff_id TEXT NOT NULL,
+            contract_version TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            status TEXT NOT NULL,
+            payload_digest_sha256 TEXT NOT NULL,
+            projection_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_handoff_events_tenant_hid
+            ON engine_handoff_events(tenant_id, handoff_id, id);
+
+        CREATE TRIGGER IF NOT EXISTS trg_handoff_events_no_update
+        BEFORE UPDATE ON engine_handoff_events
+        BEGIN
+            SELECT RAISE(ABORT, 'AUDIT_LOG_IMMUTABLE');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_handoff_events_no_delete
+        BEFORE DELETE ON engine_handoff_events
+        BEGIN
+            SELECT RAISE(ABORT, 'AUDIT_LOG_IMMUTABLE');
+        END;
+
+        -- Metadata-only agent invocation log (DELTA-IV05-07: zero prompt/output transcripts)
+        CREATE TABLE IF NOT EXISTS agent_invocations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+            actor_id INTEGER NOT NULL REFERENCES users(id),
+            correlation_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL CHECK (agent_id IN ('A0','A1','A2','A3','A4','A5','A6','A7')),
+            tuple_id TEXT,
+            purpose TEXT NOT NULL,
+            csm26_state TEXT NOT NULL,
+            fallback_used INTEGER NOT NULL DEFAULT 1 CHECK (fallback_used IN (0,1)),
+            input_digest_sha256 TEXT NOT NULL,
+            output_digest_sha256 TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_invocations_tenant_agent
+            ON agent_invocations(tenant_id, agent_id, id);
+
+        CREATE TRIGGER IF NOT EXISTS trg_agent_invocations_no_update
+        BEFORE UPDATE ON agent_invocations
+        BEGIN
+            SELECT RAISE(ABORT, 'AUDIT_LOG_IMMUTABLE');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_agent_invocations_no_delete
+        BEFORE DELETE ON agent_invocations
+        BEGIN
+            SELECT RAISE(ABORT, 'AUDIT_LOG_IMMUTABLE');
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "001_legacy_baseline", _migration_001_legacy_baseline),
     (2, "002_production_hardening_and_triggers", _migration_002_production_hardening),
@@ -1695,6 +1950,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (11, "011_product_completion_and_workflows", _migration_011_product_completion_and_workflows),
     (12, "012_product_intelligence_layer", _migration_012_product_intelligence_layer),
     (13, "013_security_privacy_integrity_remediation", _migration_013_security_privacy_integrity_remediation),
+    (14, "014_four_engines_rise_and_agent_runtime", _migration_014_four_engines_rise_and_agent_runtime),
 ]
 
 

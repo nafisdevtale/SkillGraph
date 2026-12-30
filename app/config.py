@@ -80,6 +80,15 @@ class Settings:
     s3_presign_ttl_seconds: int = 60
     s3_send_acl_header: bool = True
     s3_max_retries: int = 3
+    # Local advisory AI runtime (disabled by default; zero paid cloud APIs)
+    enable_ai_inference: bool = False
+    enable_advisory_agents: bool = False
+    local_llm_endpoint: str = ""
+    local_llm_model_id: str = "local-deterministic-fallback"
+    ai_inference_timeout_seconds: int = 15
+    ai_queue_max_depth: int = 8
+    # Governance lock guard — A7 is mandatorily disabled regardless of env
+    enable_a7_predictive: bool = False
 
     @property
     def is_production(self) -> bool:
@@ -183,7 +192,34 @@ def load_settings() -> Settings:
         s3_presign_ttl_seconds=_parse_int(os.environ.get("SKILLGRAPH_S3_PRESIGN_TTL_SECONDS"), default=60, minimum=10),
         s3_send_acl_header=_parse_bool(os.environ.get("SKILLGRAPH_S3_SEND_ACL_HEADER"), default=True),
         s3_max_retries=_parse_int(os.environ.get("SKILLGRAPH_S3_MAX_RETRIES"), default=3, minimum=1),
+        enable_ai_inference=_parse_bool(os.environ.get("SKILLGRAPH_ENABLE_AI_INFERENCE"), default=False),
+        enable_advisory_agents=_parse_bool(os.environ.get("SKILLGRAPH_ENABLE_ADVISORY_AGENTS"), default=False),
+        local_llm_endpoint=(os.environ.get("SKILLGRAPH_LOCAL_LLM_ENDPOINT") or "").strip().rstrip("/"),
+        local_llm_model_id=(os.environ.get("SKILLGRAPH_LOCAL_LLM_MODEL_ID") or "local-deterministic-fallback").strip(),
+        ai_inference_timeout_seconds=_parse_int(
+            os.environ.get("SKILLGRAPH_AI_INFERENCE_TIMEOUT_SECONDS"), default=15, minimum=1
+        ),
+        ai_queue_max_depth=_parse_int(
+            os.environ.get("SKILLGRAPH_AI_QUEUE_MAX_DEPTH"), default=8, minimum=1
+        ),
+        enable_a7_predictive=_parse_bool(os.environ.get("SKILLGRAPH_ENABLE_A7_PREDICTIVE"), default=False),
     )
+
+
+def _is_loopback_endpoint(url: str) -> bool:
+    """Return True only when url points to a loopback/localhost address (no external paid APIs)."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def validate_production_config(settings: Settings | None = None) -> Settings:
@@ -209,6 +245,21 @@ def validate_production_config(settings: Settings | None = None) -> Settings:
             )
         if not cfg.s3_endpoint_url.startswith(("https://", "http://")):
             raise RuntimeError("SKILLGRAPH_S3_ENDPOINT_URL must start with https:// or http://")
+    if cfg.enable_a7_predictive:
+        raise RuntimeError(
+            "Governance lock violation: A7 (Predictive Analytics) is MANDATORILY_DISABLED "
+            "and cannot be enabled via configuration."
+        )
+    if cfg.local_llm_endpoint and not _is_loopback_endpoint(cfg.local_llm_endpoint):
+        raise RuntimeError(
+            "Fail-closed AI configuration error: SKILLGRAPH_LOCAL_LLM_ENDPOINT must point to a "
+            "loopback/localhost address (zero mandatory external paid AI APIs)."
+        )
+    if cfg.ai_queue_max_depth > 8:
+        raise RuntimeError(
+            "Fail-closed AI configuration error: SKILLGRAPH_AI_QUEUE_MAX_DEPTH must not exceed 8 "
+            "(IV-06 bounded inference contract)."
+        )
     if cfg.is_production:
         if not cfg.signing_key or len(cfg.signing_key) < 32 or "replace-with-" in cfg.signing_key.lower():
             raise RuntimeError(

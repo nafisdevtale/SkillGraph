@@ -472,7 +472,7 @@ def test_journey_f_cross_tenant_isolation_and_live_pg16_rls(monkeypatch):
         try:
             rd = store.check_db_readiness()
             assert rd["rls_active"] is True
-            assert rd["rls_tables_verified"] == rd["rls_tables_expected"] == 29
+            assert rd["rls_tables_verified"] == rd["rls_tables_expected"] == 39
 
             with store.connection(tenant_id=1) as c1:
                 c1.execute(

@@ -283,7 +283,7 @@ BEGIN
 END
 $$;
 
--- 2g. Batch 7.1: Verify ENABLE + FORCE RLS and tenant_isolation policy on ALL 29 tenant-scoped tables
+-- 2g. Migration 014: Verify ENABLE + FORCE RLS and tenant_isolation policy on ALL 39 tenant-scoped tables
 DO $$
 DECLARE
     expected_tables TEXT[] := ARRAY[
@@ -293,7 +293,10 @@ DECLARE
         'learning_actions','learning_action_evidence','eligibility_decisions',
         'consent_history','mocks','mock_reviews','audit_events','idempotency_records',
         'reviewer_coi_declarations','student_experiences','mentor_assignments','workflow_escalations',
-        'learning_recommendation_decisions','intelligence_snapshots'
+        'learning_recommendation_decisions','intelligence_snapshots',
+        'ucev_cacg_nodes','ucev_cacg_edges','ucev_contradictions','care_plans','fair_evaluations',
+        'rise_facilities','rise_reservations','rise_execution_proofs',
+        'engine_handoff_events','agent_invocations'
     ];
     tbl TEXT;
     rls_ok BOOLEAN;
@@ -317,8 +320,8 @@ BEGIN
         END IF;
         checked_count := checked_count + 1;
     END LOOP;
-    IF checked_count <> 29 THEN
-        RAISE EXCEPTION 'RLS_TABLE_COUNT_MISMATCH: expected 29, got %', checked_count;
+    IF checked_count <> 39 THEN
+        RAISE EXCEPTION 'RLS_TABLE_COUNT_MISMATCH: expected 39, got %', checked_count;
     END IF;
 END
 $$;
@@ -383,6 +386,44 @@ BEGIN
     RAISE EXCEPTION 'DATE_RANGE_CHECK_FAIL: inverted student_experiences dates succeeded unexpectedly';
 EXCEPTION WHEN check_violation THEN
     NULL; -- expected CHECK (end_date >= start_date)
+END
+$$;
+
+-- 2i. Migration 014: Two-tenant isolation & append-only checks for new engine/RISE/agent tables
+DO $$
+DECLARE
+    cnt_a INTEGER;
+    cnt_b INTEGER;
+BEGIN
+    PERFORM set_config('app.current_tenant_id', '9101', true);
+    INSERT INTO skillgraph.rise_facilities (id, tenant_id, facility_code, name, capacity, created_by)
+    VALUES (9961, 9101, 'LAB-A-01', 'Tenant A Lab', 10, 9201);
+    INSERT INTO skillgraph.agent_invocations (
+        id, tenant_id, actor_id, correlation_id, agent_id, tuple_id, purpose,
+        csm26_state, fallback_used, input_digest_sha256, output_digest_sha256, model_id, latency_ms
+    ) VALUES (
+        9971, 9101, 9201, 'corr-a', 'A0', 'TPL-A0-01', 'ROUTE_INTENT',
+        'UNAVAILABLE_DETERMINISTIC_FALLBACK_ACTIVE', TRUE,
+        repeat('a', 64), repeat('b', 64), 'local-deterministic-fallback', 1
+    );
+
+    PERFORM set_config('app.current_tenant_id', '9102', true);
+    SELECT count(*) INTO cnt_a FROM skillgraph.rise_facilities WHERE id = 9961;
+    SELECT count(*) INTO cnt_b FROM skillgraph.agent_invocations WHERE id = 9971;
+    IF cnt_a <> 0 OR cnt_b <> 0 THEN
+        RAISE EXCEPTION 'TENANT_9102_MIG014_ISOLATION_FAIL: facilities=%, agent_inv=%', cnt_a, cnt_b;
+    END IF;
+
+    PERFORM set_config('app.current_tenant_id', '9101', true);
+END
+$$;
+
+DO $$
+BEGIN
+    DELETE FROM skillgraph.agent_invocations WHERE id = 9971;
+    RAISE EXCEPTION 'IMMUTABILITY_FAIL: DELETE on agent_invocations succeeded unexpectedly';
+EXCEPTION WHEN OTHERS THEN
+    NULL; -- expected
 END
 $$;
 

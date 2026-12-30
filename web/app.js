@@ -155,16 +155,16 @@ function renderSkillGraphPanel(graph, title = 'Verified Skill Graph & Provenance
 
 function navItems() {
   if (me.role === 'student') {
-    return [['overview', '◈', 'Overview'], ['profile', '◇', 'Skill passport'], ['gaps', '◎', 'Skill-gap closure'], ['jobs', '⌁', 'Opportunities'], ['placement', '▣', 'Placement hub'], ['mock', '▤', 'Practice rounds'], ['privacy', '◎', 'Consent & privacy'], ['security', '⛨', 'Account & security']];
+    return [['overview', '◈', 'Overview'], ['profile', '◇', 'Skill passport'], ['gaps', '◎', 'Skill-gap closure'], ['jobs', '⌁', 'Opportunities'], ['placement', '▣', 'Placement hub'], ['engines', '⬡', 'Engines & RISE'], ['ai-gov', '⊘', 'AI governance'], ['mock', '▤', 'Practice rounds'], ['privacy', '◎', 'Consent & privacy'], ['security', '⛨', 'Account & security']];
   }
   if (me.role === 'reviewer') {
-    return [['overview', '◈', 'Overview'], ['students', '⊞', 'Students & mentoring'], ['reviews', '◇', 'Evidence reviews'], ['mock-reviews', '▤', 'Mock reflections'], ['reports', '◫', 'Reports'], ['security', '⛨', 'Account & security']];
+    return [['overview', '◈', 'Overview'], ['students', '⊞', 'Students & mentoring'], ['reviews', '◇', 'Evidence reviews'], ['engines', '⬡', 'Engines & RISE'], ['ai-gov', '⊘', 'AI governance'], ['mock-reviews', '▤', 'Mock reflections'], ['reports', '◫', 'Reports'], ['security', '⛨', 'Account & security']];
   }
   if (me.role === 'college_admin') {
-    return [['overview', '◈', 'Overview'], ['students', '⊞', 'Students & mentoring'], ['reviews', '◇', 'Evidence reviews'], ['mock-reviews', '▤', 'Mock reflections'], ['drives', '▣', 'Drives & rules'], ['applications', '⌁', 'Applications & appeals'], ['reports', '◫', 'Reports'], ['users', '⊞', 'College users'], ['audit', '◎', 'Governance'], ['security', '⛨', 'Account & security']];
+    return [['overview', '◈', 'Overview'], ['students', '⊞', 'Students & mentoring'], ['reviews', '◇', 'Evidence reviews'], ['engines', '⬡', 'Engines & RISE'], ['ai-gov', '⊘', 'AI governance'], ['mock-reviews', '▤', 'Mock reflections'], ['drives', '▣', 'Drives & rules'], ['applications', '⌁', 'Applications & appeals'], ['reports', '◫', 'Reports'], ['users', '⊞', 'College users'], ['audit', '◎', 'Governance'], ['security', '⛨', 'Account & security']];
   }
   if (me.role === 'officer') {
-    return [['overview', '◈', 'Overview'], ['students', '⊞', 'Students & mentoring'], ['reviews', '◇', 'Evidence reviews'], ['mock-reviews', '▤', 'Mock reflections'], ['drives', '▣', 'Drives & rules'], ['applications', '⌁', 'Applications & appeals'], ['reports', '◫', 'Reports'], ['audit', '◎', 'Governance'], ['security', '⛨', 'Account & security']];
+    return [['overview', '◈', 'Overview'], ['students', '⊞', 'Students & mentoring'], ['reviews', '◇', 'Evidence reviews'], ['engines', '⬡', 'Engines & RISE'], ['ai-gov', '⊘', 'AI governance'], ['mock-reviews', '▤', 'Mock reflections'], ['drives', '▣', 'Drives & rules'], ['applications', '⌁', 'Applications & appeals'], ['reports', '◫', 'Reports'], ['audit', '◎', 'Governance'], ['security', '⛨', 'Account & security']];
   }
   if (me.role === 'platform_admin') {
     return [['overview', '◈', 'Platform overview'], ['tenants', '▣', 'College tenants'], ['platform-audit', '◎', 'Platform audit'], ['security', '⛨', 'Account & security']];
@@ -178,6 +178,7 @@ function shell(content) {
     mock: 'Practice assessment', privacy: 'Privacy controls', security: 'Account & security', students: 'Students & mentoring', reviews: 'Evidence verification',
     'mock-reviews': 'Mock reflection reviews', drives: 'Campus drives', reports: 'Institutional reports',
     applications: 'Applications and appeals', users: 'College user provisioning',
+    engines: 'Four Engines & RISE Exchange', 'ai-gov': 'AI Governance & Local Runtime',
     audit: 'Governance audit', candidates: 'Candidate discovery', tenants: 'College tenants', 'platform-audit': 'Platform audit log',
   };
   return `<div class="layout"><a class="skip-link" href="#main-content">Skip to main content</a><aside class="sidebar"><div class="brand"><div class="logo" aria-hidden="true">S</div><div>SkillGraph<span class="brand-sub">PROOF → OPPORTUNITY</span></div></div><nav class="nav" aria-label="Workspace navigation">${navItems().map(([id, i, t]) => `<button type="button" data-nav="${id}" class="${view === id ? 'active' : ''}" ${view === id ? 'aria-current="page"' : ''}><span aria-hidden="true">${i}</span>${esc(t)}</button>`).join('')}</nav><div class="side-footer"><b>${esc(me.tenant_name)}</b><div>${esc(me.name)} · ${esc(me.role)}</div><div class="muted">Isolated college workspace</div><div class="divider"></div><b>AI Status</b><div class="muted">Agents disabled (not implemented)</div></div></aside><main id="main-content" class="main" tabindex="-1"><header class="topbar"><div><div class="eyebrow">SkillGraph / ${esc(me.role)} workspace</div><h1>${esc(names[view] || 'Overview')}</h1><div class="mobile-identity">${esc(me.name)} · ${esc(me.role)} · ${esc(me.tenant_name)}</div></div><div class="top-actions"><span class="chip green">● Human-reviewed proof</span><span class="chip">${esc(me.tenant_name)}</span>${button('Sign out', 'logout', '', 'ghost')}</div></header><div id="viewContent">${content}</div><div class="footer-note">SkillGraph human-reviewed workflow · No autonomous AI decisions or unverified skill certifications. Paid external AI APIs: none.</div></main></div>`;
@@ -669,10 +670,10 @@ async function accountSecurityView() {
 }
 
 const screens = {
-  student: { overview: studentOverview, profile: studentProfile, gaps: studentGaps, jobs: studentJobs, placement: studentPlacement, mock: studentMock, privacy: studentPrivacy, security: accountSecurityView },
-  reviewer: { overview: reviewerOverview, students: studentsMentoringView, reviews: officerReviews, 'mock-reviews': mockReviewsView, reports: institutionalReportsView, security: accountSecurityView },
-  officer: { overview: officerOverview, students: studentsMentoringView, reviews: officerReviews, 'mock-reviews': mockReviewsView, drives: officerDrives, applications: officerApplications, reports: institutionalReportsView, audit: officerAudit, security: accountSecurityView },
-  college_admin: { overview: officerOverview, students: studentsMentoringView, reviews: officerReviews, 'mock-reviews': mockReviewsView, drives: officerDrives, applications: officerApplications, reports: institutionalReportsView, users: collegeUsersView, audit: officerAudit, security: accountSecurityView },
+  student: { overview: studentOverview, profile: studentProfile, gaps: studentGaps, jobs: studentJobs, placement: studentPlacement, engines: enginesRiseView, 'ai-gov': aiGovernanceView, mock: studentMock, privacy: studentPrivacy, security: accountSecurityView },
+  reviewer: { overview: reviewerOverview, students: studentsMentoringView, reviews: officerReviews, engines: enginesRiseView, 'ai-gov': aiGovernanceView, 'mock-reviews': mockReviewsView, reports: institutionalReportsView, security: accountSecurityView },
+  officer: { overview: officerOverview, students: studentsMentoringView, reviews: officerReviews, engines: enginesRiseView, 'ai-gov': aiGovernanceView, 'mock-reviews': mockReviewsView, drives: officerDrives, applications: officerApplications, reports: institutionalReportsView, audit: officerAudit, security: accountSecurityView },
+  college_admin: { overview: officerOverview, students: studentsMentoringView, reviews: officerReviews, engines: enginesRiseView, 'ai-gov': aiGovernanceView, 'mock-reviews': mockReviewsView, drives: officerDrives, applications: officerApplications, reports: institutionalReportsView, users: collegeUsersView, audit: officerAudit, security: accountSecurityView },
   recruiter: { overview: recruiterOverview, candidates: recruiterCandidates, security: accountSecurityView },
   platform_admin: { overview: platformOverview, tenants: platformTenants, 'platform-audit': platformAuditView, security: accountSecurityView },
 };
@@ -725,6 +726,11 @@ async function submitForm(form) {
   if (submitBtn) submitBtn.disabled = true;
   const t = form.dataset.form, d = formData(form), id = Number(form.dataset.id);
   try {
+    if (t === 'rise-facility') {
+      await api('/engines/rise/facilities', { method: 'POST', body: { facility_code: d.facility_code, name: d.name, capacity: Number(d.capacity) } });
+      notify('RISE shared facility registered');
+      return render();
+    }
     if (t === 'login') {
       const r = await api('/auth/login', { method: 'POST', body: d, ignoreAuthRedirect: true });
       csrfToken = r.csrf_token || '';
@@ -1394,6 +1400,76 @@ root.addEventListener('click', async e => {
       return render();
     }
     if (act === 'close-dossier') { selectedDossier = null; return render(); }
+    if (act === 'ucev-recompute') {
+      const res = await api('/engines/ucev/recompute', { method: 'POST', body: { method: 'M1', verify_with_oracle: true } });
+      notify(`UCEV recomputed (${Object.keys(res.states || {}).length} nodes, oracle match: ${res.oracle_match})`);
+      return render();
+    }
+    if (act === 'ucev-resolve') {
+      await api(`/engines/ucev/contradictions/${b.dataset.id}/resolve`, {
+        method: 'POST',
+        body: { expected_version: Number(b.dataset.ver), status: 'RESOLVED', resolution_note: 'Reviewed by authorized human assessor.', coi_cleared: true, has_verified_evidence: true },
+      });
+      notify('Contradiction resolved by human reviewer');
+      return render();
+    }
+    if (act === 'care-sample-plan') {
+      await api('/engines/care/plan', {
+        method: 'POST',
+        body: {
+          learner_ref: 'self',
+          learner_constraints: { weekly_available_hours: 20, rest_hours: 4, care_hours: 2, work_hours: 0, commute_hours: 2, initial_savings_inr: '2000.00', protected_reserve_floor_inr_by_month: { 1: '500.00' } },
+          candidate_plans: [
+            { plan_id: 'track-a', title: 'Core Lab Track', channel: 'CH-1', resource_status: 'CONFIRMED_FREE', weekly_hours_required: 8, gain: 0.85, reuse: 0.7, accessibility: 0.9, occupational_diversity: 0.65, feasibility_margin: 0.7, scenario_stability: 0.8, neg_directional_transition_cost: -0.2, ledger_entries: [{ date_iso: '2026-12-05', month_index: 1, kind: 'PLAN_COMMITMENT', amount_inr: '300.00', description: 'Workbook' }] },
+            { plan_id: 'track-b', title: 'Broad Cross-Channel Track', channel: 'CH-2', resource_status: 'CONFIRMED_FREE', weekly_hours_required: 10, gain: 0.65, reuse: 0.6, accessibility: 0.8, occupational_diversity: 0.92, feasibility_margin: 0.6, scenario_stability: 0.88, neg_directional_transition_cost: -0.35, ledger_entries: [] },
+          ],
+        },
+      });
+      notify('CARE 7D and 5D Pareto plan generated');
+      return render();
+    }
+    if (act === 'care-decide') {
+      await api(`/engines/care/plans/${b.dataset.id}/decision`, { method: 'POST', body: { decision: b.dataset.dec } });
+      notify(`Plan decision recorded: ${b.dataset.dec}`);
+      return render();
+    }
+    if (act === 'rise-hold') {
+      const start = new Date(Date.now() + 3600 * 1000).toISOString().slice(0, 19) + 'Z';
+      const end = new Date(Date.now() + 7200 * 1000).toISOString().slice(0, 19) + 'Z';
+      await api('/engines/rise/reservations', { method: 'POST', body: { facility_id: Number(b.dataset.id), start_utc: start, end_utc: end, seats: 1, ttl_seconds: 900, idempotency_key: newIdemKey() } });
+      notify('RISE HELD reservation created (not yet confirmed)');
+      return render();
+    }
+    if (act === 'rise-confirm') {
+      await api(`/engines/rise/reservations/${b.dataset.id}/transition`, { method: 'POST', body: { expected_version: Number(b.dataset.ver), target_status: 'CONFIRMED_RESERVED' } });
+      notify('RISE reservation confirmed');
+      return render();
+    }
+    if (act === 'rise-cancel') {
+      await api(`/engines/rise/reservations/${b.dataset.id}/transition`, { method: 'POST', body: { expected_version: Number(b.dataset.ver), target_status: 'CANCELLED', reason_code: 'LEARNER_VOLUNTARY' } });
+      notify('RISE reservation cancelled');
+      return render();
+    }
+    if (act === 'agent-preview-a0') {
+      const purp = me.role === 'reviewer' ? 'EXPLAIN_WORKFLOW_STEP' : 'ROUTE_INTENT';
+      lastAgentPreview = await api('/agents/invoke', { method: 'POST', body: { agent_id: 'A0', purpose: purp, payload: { intent_text: 'help me understand my skill gap plan' } } });
+      notify('A0 deterministic fallback preview generated');
+      return render();
+    }
+    if (act === 'verify-ui10-blocked') {
+      try {
+        await api('/ui-10/research');
+        lastUi10Result = 'UNEXPECTED: UI-10 returned 200!';
+      } catch (e) {
+        lastUi10Result = `Verified fail-closed block: ${e.message}`;
+      }
+      return render();
+    }
+    if (act === 'agent-run-eval') {
+      lastEvalResult = await api('/agents/eval/run', { method: 'POST' });
+      notify(`Offline agent eval: ${lastEvalResult.passed_checks}/${lastEvalResult.total_checks} passed`);
+      return render();
+    }
     if (act === 'apply') {
       const out = await api(`/jobs/${b.dataset.id}/apply`, { method: 'POST', headers: { 'Idempotency-Key': newIdemKey() } });
       if (out.status === 'not_eligible') {
@@ -1409,5 +1485,91 @@ root.addEventListener('click', async e => {
     }
   } catch (err) { notify(err.message, true); }
 });
+
+let lastAgentPreview = null;
+let lastEvalResult = null;
+let lastUi10Result = null;
+
+async function enginesRiseView() {
+  const [status, ucevNodes, contradictions, carePlans, fairEvals, facilities, reservations] = await Promise.all([
+    api('/engines/status'),
+    api('/engines/ucev/nodes'),
+    api('/engines/ucev/contradictions'),
+    api('/engines/care/plans'),
+    api('/engines/fair/evaluations'),
+    api('/engines/rise/facilities'),
+    api('/engines/rise/reservations'),
+  ]);
+  const c = status.counts || {};
+  const nodes = ucevNodes.nodes || [];
+  const ctrs = contradictions.contradictions || [];
+  const plans = carePlans.plans || [];
+  const evals = fairEvals.evaluations || [];
+  const facs = facilities.facilities || [];
+  const ress = reservations.reservations || [];
+  const canManageRise = ['officer', 'college_admin'].includes(me.role);
+  const canResolve = ['reviewer', 'officer', 'college_admin'].includes(me.role);
+
+  let html = `<div class="banner"><div><div class="eyebrow">Four deterministic mathematical engines</div><h2>UCEV · CARE · FAIR · RISE</h2><p>All four engines execute deterministically with strict tenant isolation, explicit human authority, and zero hidden composite scores. Conflict/gap locks: <b>ENG-RB-06</b> local canonical, <b>CONF-14</b> OPEN_DECISION.</p></div><div class="symbol" aria-hidden="true">⬡</div></div>`;
+  html += `<div class="grid stats">${metric('UCEV CACG nodes', c.ucev_nodes ?? 0, `${c.ucev_open_contradictions ?? 0} open contradiction(s)`)}${metric('CARE plans', c.care_plans ?? 0, 'Separate 7D & 5D frontiers')}${metric('FAIR evaluations', c.fair_evaluations ?? 0, '6-state immutable matrix')}${metric('RISE facilities', c.rise_facilities ?? 0, `${c.rise_reservations ?? 0} reservation(s)`)}</div>`;
+
+  const ucevRows = nodes.length
+    ? `<div class="table-wrap"><table><thead><tr><th>Key</th><th>Type</th><th>T vs S Kind</th><th>Status</th><th>Currency</th><th>Weakest Trust</th></tr></thead><tbody>${nodes.slice(0, 12).map(n => `<tr><td class="strong">${esc(n.node_key)}</td><td>${esc(n.node_type)}</td><td>${badge(n.record_kind)}</td><td>${badge(n.status)}</td><td>${badge(n.currency_state)}</td><td>${esc(n.trust?.weakest_property || 'n/a')}</td></tr>`).join('')}</tbody></table></div>`
+    : empty('No UCEV CACG nodes recorded in this workspace yet.');
+  const ctrList = ctrs.length
+    ? `<div style="margin-top:12px">${ctrs.slice(0, 8).map(ct => `<div class="listitem"><div class="row spread"><div><strong>${esc(ct.competency_id)}</strong> — ${esc(ct.summary)}<p class="small">Version ${ct.version} · ${ct.resolution_note ? esc(ct.resolution_note) : 'Awaiting human review'}</p></div><div class="row">${badge(ct.status)}${canResolve && ct.status === 'OPEN' ? button('Resolve (COI cleared)', 'ucev-resolve', `data-id="${ct.id}" data-ver="${ct.version}"`, 'secondary') : ''}</div></div></div>`).join('')}</div>`
+    : '';
+  html += `<div style="margin-top:18px">${panel('Engine 1 · UCEV (Verification & Provenance)', 'Historical contribution T(l,a,r) strictly separated from current proficiency S(l,c,t)', ucevRows + ctrList, button('Run M1 + Oracle check', 'ucev-recompute', '', 'secondary'))}</div>`;
+
+  const careBody = plans.length
+    ? plans.slice(0, 3).map(pl => {
+        const f7 = pl.developmental_7d_frontier || [];
+        const f5 = pl.foresight_5d_frontier || [];
+        return `<div class="listitem"><div class="row spread"><div><strong>Plan #${pl.id}</strong> ${badge(pl.planning_status)} ${badge(pl.decision_status)}<p class="small">No single scalar score — two separate Pareto frontiers below.</p></div><div class="row">${me.role === 'student' ? `${button('Accept', 'care-decide', `data-id="${pl.id}" data-dec="ACCEPT"`, 'secondary')}${button('Reject', 'care-decide', `data-id="${pl.id}" data-dec="REJECT"`, 'ghost')}${button('Dismiss', 'care-decide', `data-id="${pl.id}" data-dec="DISMISS"`, 'ghost')}` : ''}</div></div>
+        <div class="grid cols-2" style="margin-top:10px">
+          <div><div class="small strong">7D Developmental Frontier (${f7.length} non-dominated)</div><div class="table-wrap"><table><thead><tr><th>Plan</th><th>Gain</th><th>Reuse</th><th>Access</th><th>Diversity</th></tr></thead><tbody>${f7.map(p => `<tr><td>${esc(p.plan_id)}</td><td>${esc(p.gain)}</td><td>${esc(p.reuse)}</td><td>${esc(p.accessibility)}</td><td>${esc(p.occupational_diversity)}</td></tr>`).join('') || '<tr><td colspan="5">None feasible</td></tr>'}</tbody></table></div></div>
+          <div><div class="small strong">5D Career Foresight Frontier (${f5.length}, omits gain/reuse)</div><div class="table-wrap"><table><thead><tr><th>Plan</th><th>Access</th><th>Diversity</th><th>Margin</th><th>Stability</th></tr></thead><tbody>${f5.map(p => `<tr><td>${esc(p.plan_id)}</td><td>${esc(p.accessibility)}</td><td>${esc(p.occupational_diversity)}</td><td>${esc(p.feasibility_margin)}</td><td>${esc(p.scenario_stability)}</td></tr>`).join('') || '<tr><td colspan="5">None feasible</td></tr>'}</tbody></table></div></div>
+        </div></div>`;
+      }).join('')
+    : empty('No CARE pathway plans generated yet. Click Generate sample plan to preview.');
+  html += `<div style="margin-top:18px">${panel('Engine 2 · CARE (Mastery & Constraint-Aware Planning)', 'Exact integer-paise dated ledger (ENG-RB-01) · HELD is never confirmed access', careBody, button('Generate sample plan', 'care-sample-plan', '', 'secondary'))}</div>`;
+
+  const fairBody = evals.length
+    ? `<div class="table-wrap"><table><thead><tr><th>ID</th><th>Opportunity</th><th>Disposition</th><th>Blind mode</th><th>Requirements</th><th>Hiring decision</th></tr></thead><tbody>${evals.slice(0, 8).map(ev => `<tr><td>#${ev.id}</td><td class="strong">${esc(ev.opportunity_id)}</td><td>${badge(ev.disposition_status)}</td><td>${ev.blind_mode ? 'ON' : 'OFF'}</td><td>${(ev.matrix || []).map(m => `${esc(m.requirement_id)}:${badge(m.state)}`).join(' ')}</td><td>Human only</td></tr>`).join('')}</tbody></table></div>`
+    : empty('No FAIR 6-state matrix evaluations recorded yet.');
+  html += `<div style="margin-top:18px">${panel('Engine 3 · FAIR (6-State Evaluation & Selective Disclosure)', 'Missing evidence is UNKNOWN (never auto-GAP) · PREFERRED never blocks · 14-day internal appeal target', fairBody)}</div>`;
+
+  const facTable = facs.length
+    ? `<div class="table-wrap"><table><thead><tr><th>Code</th><th>Facility</th><th>Capacity</th><th>Availability (CSM-11)</th><th>Safety Hold</th><th>Version</th><th>Action</th></tr></thead><tbody>${facs.map(f => `<tr><td class="strong">${esc(f.facility_code)}</td><td>${esc(f.name)}</td><td>${f.capacity}</td><td>${badge(f.availability_state)}</td><td>${f.safety_hold_active ? badge('SAFETY_HOLD') : 'Clear'}</td><td>v${f.version}</td><td>${f.availability_state === 'AVAILABLE' ? button('Hold 1 seat', 'rise-hold', `data-id="${f.id}"`, 'secondary') : 'Unavailable'}</td></tr>`).join('')}</tbody></table></div>`
+    : empty('No RISE shared facilities registered yet.');
+  const resTable = ress.length
+    ? `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>ID</th><th>Facility</th><th>Window (UTC)</th><th>Seats</th><th>Status (CSM-12)</th><th>Version</th><th>Actions</th></tr></thead><tbody>${ress.slice(0, 10).map(r => `<tr><td>#${r.id}</td><td>#${r.facility_id}</td><td class="small">${esc(r.start_utc)} → ${esc(r.end_utc)}</td><td>${r.seats}</td><td>${badge(r.status)}</td><td>v${r.version}</td><td>${r.status === 'HELD' ? `${button('Confirm', 'rise-confirm', `data-id="${r.id}" data-ver="${r.version}"`, 'secondary')} ${button('Cancel', 'rise-cancel', `data-id="${r.id}" data-ver="${r.version}"`, 'ghost')}` : r.status === 'CONFIRMED_RESERVED' ? button('Cancel', 'rise-cancel', `data-id="${r.id}" data-ver="${r.version}"`, 'ghost') : '—'}</td></tr>`).join('')}</tbody></table></div>`
+    : '';
+  const facForm = canManageRise
+    ? `<form class="form inline-grid" data-form="rise-facility" style="margin-top:14px"><label>Code<input name="facility_code" required placeholder="LAB-01"></label><label>Name<input name="name" required placeholder="Shared Robotics Lab"></label><label>Capacity<input name="capacity" type="number" min="0" value="10" required></label><button type="submit" class="button secondary">Register facility</button></form>`
+    : '';
+  html += `<div style="margin-top:18px">${panel('Engine 4 · RISE (Shared Infrastructure & MVCC Reservations)', 'Separate CSM-11 availability & CSM-12 reservation lifecycles · Peak concurrent sweep-line capacity', facTable + resTable + facForm)}</div>`;
+  return html;
+}
+
+async function aiGovernanceView() {
+  const [st, rt] = await Promise.all([api('/agents/status'), api('/agents/runtime/health')]);
+  const canAudit = ['officer', 'college_admin'].includes(me.role);
+  const invs = canAudit ? ((await api('/agents/invocations')).invocations || []) : [];
+
+  let html = `<div class="banner"><div><div class="eyebrow">Governance locks &amp; local advisory AI runtime</div><h2>AI Inference Disabled by Default</h2><p>All 8 agent contracts (A0–A7) and exact 23 IV-06 allowlist tuples are installed for offline governance and deterministic fallback. Paid external AI APIs: <b>0</b>.</p></div><div class="symbol" aria-hidden="true">⊘</div></div>`;
+  html += `<div class="grid stats">${metric('AI inference', st.ai_inference_enabled ? 'ENABLED' : 'DISABLED', 'Default fail-closed')}${metric('A7 predictive', st.a7_status, 'Unconditionally blocked')}${metric('UI-10 research', st.ui_10_status, 'HTTP 403 fail-closed')}${metric('Allowlist tuples', st.allowlist_tuple_count, 'Deny-by-default IV-06')}</div>`;
+
+  const agentRows = (st.agents || []).map(a => `<tr><td class="strong">${esc(a.agent_id)}</td><td>${badge(a.status)}</td></tr>`).join('');
+  html += `<div class="grid cols-2" style="margin-top:18px">
+    ${panel('Eight-Agent Contract Roster', 'Advisory only — zero authoritative write grants', `<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Status</th></tr></thead><tbody>${agentRows}</tbody></table></div>`)}
+    ${panel('Bounded Inference & Adapter Health', `Adapter: ${esc(rt.adapter)}`, `<div class="stack"><div class="row spread"><span>Max depth / fan-out / queue</span><b>${st.bounded_inference_limits.max_depth} / ${st.bounded_inference_limits.max_fan_out} / ${st.bounded_inference_limits.queue_max_depth}</b></div><div class="row spread"><span>LLM concurrency</span><b>${st.bounded_inference_limits.llm_concurrency}</b></div><div class="row spread"><span>Cycles permitted</span><b>${st.bounded_inference_limits.cycles_permitted ? 'YES' : 'NO'}</b></div><div class="row spread"><span>CONF-14 rubric equivalence</span><b>${esc(st.conf_14_status)}</b></div><div class="row spread"><span>Deterministic fallback ready</span><b>${rt.deterministic_fallback_ready ? 'YES' : 'NO'}</b></div></div><div class="row" style="margin-top:14px">${button('Preview A0 deterministic route', 'agent-preview-a0', '', 'secondary')}${button('Verify UI-10 blocked (403)', 'verify-ui10-blocked', '', 'ghost')}${canAudit ? button('Run offline eval harness', 'agent-run-eval', '', 'secondary') : ''}</div>${lastAgentPreview ? `<div class="alert" style="margin-top:12px"><b>A0 preview (${esc(lastAgentPreview.csm26_state)}):</b> ${esc(lastAgentPreview.output?.summary || '')}</div>` : ''}${lastUi10Result ? `<div class="alert good" style="margin-top:12px"><b>UI-10 check:</b> ${esc(lastUi10Result)}</div>` : ''}${lastEvalResult ? `<div class="alert good" style="margin-top:12px"><b>Offline eval:</b> ${lastEvalResult.passed_checks}/${lastEvalResult.total_checks} checks passed (AI inference used: false).</div>` : ''}`)}
+  </div>`;
+
+  if (canAudit) {
+    html += `<div style="margin-top:18px">${panel('Metadata-Only Invocation Log (DELTA-IV05-07)', 'Zero prompt or output transcripts stored', invs.length ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Agent</th><th>Tuple</th><th>Purpose</th><th>State (CSM-26)</th><th>Fallback</th></tr></thead><tbody>${invs.slice(0, 15).map(i => `<tr><td class="small">${esc(i.created_at)}</td><td class="strong">${esc(i.agent_id)}</td><td>${esc(i.tuple_id || '')}</td><td>${esc(i.purpose)}</td><td>${badge(i.csm26_state)}</td><td>${i.fallback_used ? 'YES' : 'NO'}</td></tr>`).join('')}</tbody></table></div>` : empty('No agent invocations recorded yet.'))}</div>`;
+  }
+  return html;
+}
 
 render();

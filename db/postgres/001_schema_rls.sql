@@ -753,6 +753,258 @@ DROP TRIGGER IF EXISTS trg_intel_snap_no_delete ON intelligence_snapshots;
 CREATE TRIGGER trg_intel_snap_no_delete BEFORE DELETE ON intelligence_snapshots
     FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
 
+-- Migration 014 parity: Four mathematical engines (UCEV, CARE, FAIR, RISE), cross-engine handoffs & agent metadata log
+CREATE TABLE IF NOT EXISTS ucev_cacg_nodes (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           BIGINT NOT NULL REFERENCES tenants(id),
+    user_id             BIGINT,
+    node_key            TEXT NOT NULL,
+    node_type           TEXT NOT NULL CHECK (node_type IN (
+                            'EVIDENCE','ACTIVITY','IDENTITY','REVISION','ARTIFACT',
+                            'TEST','ASSESSMENT','COMPETENCY','ASSERTION'
+                        )),
+    record_kind         TEXT NOT NULL DEFAULT 'GENERAL' CHECK (record_kind IN (
+                            'HISTORICAL_CONTRIBUTION','CURRENT_PROFICIENCY','GENERAL'
+                        )),
+    status              TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN (
+                            'ACTIVE','VALID','SUBMITTED','OBSERVED','ASSESSED',
+                            'VERIFIED','DISPUTED','REVOKED','INVALIDATED','EXPIRED','TOMBSTONED'
+                        )),
+    role_label          TEXT NOT NULL DEFAULT 'EVIDENCE',
+    property_name       TEXT NOT NULL DEFAULT 'competency',
+    version             INTEGER NOT NULL DEFAULT 1,
+    proficiency_level   TEXT CHECK (proficiency_level IS NULL OR proficiency_level IN ('L1','L2','L3','L4','L5')),
+    currency_state      TEXT NOT NULL DEFAULT 'CURRENCY_UNKNOWN' CHECK (currency_state IN (
+                            'CURRENT','CURRENCY_UNKNOWN','DELTA_UPDATE_REQUIRED',
+                            'REFRESH_RECOMMENDED','REVERIFICATION_REQUIRED'
+                        )),
+    trust_json          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    uncertainty_6d_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    metadata_json       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_by          BIGINT NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, node_key),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, created_by) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_ucev_nodes_tenant_type
+    ON ucev_cacg_nodes(tenant_id, node_type, id);
+
+CREATE TABLE IF NOT EXISTS ucev_cacg_edges (
+    id                BIGSERIAL PRIMARY KEY,
+    tenant_id         BIGINT NOT NULL REFERENCES tenants(id),
+    target_node_key   TEXT NOT NULL,
+    dnf_clauses_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    role_label        TEXT NOT NULL DEFAULT 'SUPPORTS',
+    property_name     TEXT NOT NULL DEFAULT 'competency',
+    version           INTEGER NOT NULL DEFAULT 1,
+    created_by        BIGINT NOT NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, created_by) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_ucev_edges_tenant_target
+    ON ucev_cacg_edges(tenant_id, target_node_key);
+
+CREATE TABLE IF NOT EXISTS ucev_contradictions (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           BIGINT NOT NULL REFERENCES tenants(id),
+    user_id             BIGINT NOT NULL,
+    competency_id       TEXT NOT NULL,
+    assertion_ids_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    summary             TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','RESOLVED','DISMISSED')),
+    resolution_note     TEXT,
+    resolved_by         BIGINT,
+    resolved_at         TIMESTAMPTZ,
+    version             INTEGER NOT NULL DEFAULT 1,
+    created_by          BIGINT NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, resolved_by) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, created_by) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_ucev_contradictions_tenant_status
+    ON ucev_contradictions(tenant_id, status, id);
+
+CREATE TABLE IF NOT EXISTS care_plans (
+    id                   BIGSERIAL PRIMARY KEY,
+    tenant_id            BIGINT NOT NULL REFERENCES tenants(id),
+    user_id              BIGINT NOT NULL,
+    planning_status      TEXT NOT NULL CHECK (planning_status IN (
+                             'FEASIBLE','INFEASIBLE','MISSING_INPUTS','TIMEOUT','UNCONFIRMED_RESOURCE'
+                         )),
+    decision_status      TEXT NOT NULL DEFAULT 'PENDING' CHECK (decision_status IN (
+                             'PENDING','ACCEPT','REJECT','DISMISS'
+                         )),
+    engine_version       TEXT NOT NULL,
+    input_digest_sha256  TEXT NOT NULL,
+    output_digest_sha256 TEXT NOT NULL,
+    frontier_7d_json     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    frontier_5d_json     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    payload_json         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    decided_at           TIMESTAMPTZ,
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_care_plans_tenant_user
+    ON care_plans(tenant_id, user_id, id);
+
+CREATE TABLE IF NOT EXISTS fair_evaluations (
+    id                   BIGSERIAL PRIMARY KEY,
+    tenant_id            BIGINT NOT NULL REFERENCES tenants(id),
+    user_id              BIGINT NOT NULL,
+    actor_id             BIGINT NOT NULL,
+    opportunity_id       TEXT NOT NULL,
+    disposition_status   TEXT NOT NULL CHECK (disposition_status IN (
+                             'ELIGIBLE_SHORTLIST','ROUTE_ALT_ASSESSMENT','PENDING_STATUTORY_VERIFY',
+                             'HOLD_DISPUTE_ADJUDICATION','HOLD_TEMP_OUTAGE','REJECT_UNMET_HARD'
+                         )),
+    blind_mode           BOOLEAN NOT NULL DEFAULT TRUE,
+    engine_version       TEXT NOT NULL,
+    input_digest_sha256  TEXT NOT NULL,
+    output_digest_sha256 TEXT NOT NULL,
+    matrix_json          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    payload_json         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, actor_id) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_fair_evals_tenant_user
+    ON fair_evaluations(tenant_id, user_id, id);
+
+DROP TRIGGER IF EXISTS trg_fair_evals_no_update ON fair_evaluations;
+CREATE TRIGGER trg_fair_evals_no_update BEFORE UPDATE ON fair_evaluations
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+DROP TRIGGER IF EXISTS trg_fair_evals_no_delete ON fair_evaluations;
+CREATE TRIGGER trg_fair_evals_no_delete BEFORE DELETE ON fair_evaluations
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+CREATE TABLE IF NOT EXISTS rise_facilities (
+    id                      BIGSERIAL PRIMARY KEY,
+    tenant_id               BIGINT NOT NULL REFERENCES tenants(id),
+    facility_code           TEXT NOT NULL,
+    name                    TEXT NOT NULL,
+    cluster_region          TEXT NOT NULL DEFAULT 'IN-DEFAULT',
+    partner_name            TEXT NOT NULL DEFAULT 'Institutional Partner',
+    partner_vetting_status  TEXT NOT NULL DEFAULT 'ACTIVE_VETTED' CHECK (partner_vetting_status IN (
+                                'APPLIED_PENDING_VETTING','ACTIVE_VETTED','RESTRICTED_BY_SANCTION',
+                                'SUSPENDED_IMMEDIATE','EXIT_SUCCESSION_IN_PROGRESS','TERMINATED_EXITED'
+                            )),
+    capacity                INTEGER NOT NULL CHECK (capacity >= 0),
+    availability_state      TEXT NOT NULL DEFAULT 'AVAILABLE' CHECK (availability_state IN ('AVAILABLE','UNAVAILABLE')),
+    safety_hold_active      BOOLEAN NOT NULL DEFAULT FALSE,
+    safety_hold_reporter_id BIGINT,
+    unavailable_reason      TEXT,
+    version                 INTEGER NOT NULL DEFAULT 1,
+    created_by              BIGINT NOT NULL,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, facility_code),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, safety_hold_reporter_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, created_by) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_rise_facilities_tenant_state
+    ON rise_facilities(tenant_id, availability_state, id);
+
+CREATE TABLE IF NOT EXISTS rise_reservations (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           BIGINT NOT NULL REFERENCES tenants(id),
+    facility_id         BIGINT NOT NULL,
+    learner_id          BIGINT NOT NULL,
+    start_utc           TIMESTAMPTZ NOT NULL,
+    end_utc             TIMESTAMPTZ NOT NULL,
+    seats               INTEGER NOT NULL DEFAULT 1 CHECK (seats >= 1),
+    status              TEXT NOT NULL DEFAULT 'HELD' CHECK (status IN (
+                            'HELD','CONFIRMED_RESERVED','CONSUMED','EXPIRED','CANCELLED'
+                        )),
+    reason_code         TEXT,
+    ttl_seconds         INTEGER NOT NULL DEFAULT 900 CHECK (ttl_seconds > 0),
+    expires_at_utc      TIMESTAMPTZ NOT NULL,
+    idempotency_digest  TEXT NOT NULL,
+    version             INTEGER NOT NULL DEFAULT 1,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (end_utc > start_utc),
+    UNIQUE (tenant_id, idempotency_digest),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, facility_id) REFERENCES rise_facilities(tenant_id, id),
+    FOREIGN KEY (tenant_id, learner_id) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_rise_reservations_facility_window
+    ON rise_reservations(tenant_id, facility_id, status, start_utc, end_utc);
+
+CREATE TABLE IF NOT EXISTS rise_execution_proofs (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           BIGINT NOT NULL REFERENCES tenants(id),
+    reservation_id      BIGINT NOT NULL,
+    learner_id          BIGINT NOT NULL,
+    supervisor_id       BIGINT NOT NULL,
+    token_digest_sha256 TEXT NOT NULL,
+    actual_start_utc    TIMESTAMPTZ NOT NULL,
+    actual_end_utc      TIMESTAMPTZ NOT NULL,
+    nda_safe_feedback   TEXT NOT NULL DEFAULT '',
+    csm13_state         TEXT NOT NULL DEFAULT 'TOKEN_BURNED_VERIFIED',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (supervisor_id <> learner_id),
+    CHECK (actual_end_utc > actual_start_utc),
+    UNIQUE (tenant_id, token_digest_sha256),
+    FOREIGN KEY (tenant_id, reservation_id) REFERENCES rise_reservations(tenant_id, id),
+    FOREIGN KEY (tenant_id, learner_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, supervisor_id) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_rise_proofs_tenant_res
+    ON rise_execution_proofs(tenant_id, reservation_id);
+
+CREATE TABLE IF NOT EXISTS engine_handoff_events (
+    id                    BIGSERIAL PRIMARY KEY,
+    tenant_id             BIGINT NOT NULL REFERENCES tenants(id),
+    actor_id              BIGINT NOT NULL,
+    handoff_id            TEXT NOT NULL,
+    contract_version      TEXT NOT NULL,
+    idempotency_key       TEXT NOT NULL,
+    status                TEXT NOT NULL,
+    payload_digest_sha256 TEXT NOT NULL,
+    projection_json       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, actor_id) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_handoff_events_tenant_hid
+    ON engine_handoff_events(tenant_id, handoff_id, id);
+
+DROP TRIGGER IF EXISTS trg_handoff_events_no_update ON engine_handoff_events;
+CREATE TRIGGER trg_handoff_events_no_update BEFORE UPDATE ON engine_handoff_events
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+DROP TRIGGER IF EXISTS trg_handoff_events_no_delete ON engine_handoff_events;
+CREATE TRIGGER trg_handoff_events_no_delete BEFORE DELETE ON engine_handoff_events
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+CREATE TABLE IF NOT EXISTS agent_invocations (
+    id                   BIGSERIAL PRIMARY KEY,
+    tenant_id            BIGINT NOT NULL REFERENCES tenants(id),
+    actor_id             BIGINT NOT NULL,
+    correlation_id       TEXT NOT NULL,
+    agent_id             TEXT NOT NULL CHECK (agent_id IN ('A0','A1','A2','A3','A4','A5','A6','A7')),
+    tuple_id             TEXT,
+    purpose              TEXT NOT NULL,
+    csm26_state          TEXT NOT NULL,
+    fallback_used        BOOLEAN NOT NULL DEFAULT TRUE,
+    input_digest_sha256  TEXT NOT NULL,
+    output_digest_sha256 TEXT NOT NULL,
+    model_id             TEXT NOT NULL,
+    latency_ms           INTEGER NOT NULL DEFAULT 0,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, actor_id) REFERENCES users(tenant_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_invocations_tenant_agent
+    ON agent_invocations(tenant_id, agent_id, id);
+
+DROP TRIGGER IF EXISTS trg_agent_invocations_no_update ON agent_invocations;
+CREATE TRIGGER trg_agent_invocations_no_update BEFORE UPDATE ON agent_invocations
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+DROP TRIGGER IF EXISTS trg_agent_invocations_no_delete ON agent_invocations;
+CREATE TRIGGER trg_agent_invocations_no_delete BEFORE DELETE ON agent_invocations
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
 -- PostgreSQL self-review DB enforcement on mock_reviews matching SQLite trigger parity
 CREATE OR REPLACE FUNCTION skillgraph.reject_mock_self_review()
 RETURNS TRIGGER LANGUAGE plpgsql SET search_path = pg_catalog, skillgraph, pg_temp AS $$
@@ -864,7 +1116,10 @@ BEGIN
         'learning_actions','learning_action_evidence','eligibility_decisions',
         'consent_history','mocks','mock_reviews','audit_events','idempotency_records',
         'reviewer_coi_declarations','student_experiences','mentor_assignments','workflow_escalations',
-        'learning_recommendation_decisions','intelligence_snapshots'
+        'learning_recommendation_decisions','intelligence_snapshots',
+        'ucev_cacg_nodes','ucev_cacg_edges','ucev_contradictions','care_plans','fair_evaluations',
+        'rise_facilities','rise_reservations','rise_execution_proofs',
+        'engine_handoff_events','agent_invocations'
     ]
     LOOP
         EXECUTE format('ALTER TABLE skillgraph.%I ENABLE ROW LEVEL SECURITY', tbl);
@@ -901,17 +1156,19 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     consent_history, mocks, mock_reviews, idempotency_records, reviewer_coi_declarations,
     student_experiences, mentor_assignments, workflow_escalations,
     learning_recommendation_decisions,
+    ucev_cacg_nodes, ucev_cacg_edges, ucev_contradictions, care_plans,
+    rise_facilities, rise_reservations, rise_execution_proofs,
     shared_rate_limit_counters
 TO skillgraph_app;
 GRANT SELECT, INSERT ON
     audit_events, platform_audit_events, security_failure_audit, eligibility_decisions,
     application_stage_transitions, schedule_history, offer_outcomes_audit,
-    intelligence_snapshots
+    intelligence_snapshots, fair_evaluations, engine_handoff_events, agent_invocations
 TO skillgraph_app;
 REVOKE UPDATE, DELETE, TRUNCATE ON
     audit_events, platform_audit_events, security_failure_audit, eligibility_decisions,
     application_stage_transitions, schedule_history, offer_outcomes_audit,
-    intelligence_snapshots
+    intelligence_snapshots, fair_evaluations, engine_handoff_events, agent_invocations
 FROM skillgraph_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA skillgraph TO skillgraph_app;
 

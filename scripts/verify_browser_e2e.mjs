@@ -552,6 +552,20 @@ async function main() {
     await waitForSelector(cdp, '#main-content h1');
     a11yAudits.push(await runA11yAudit(cdp, 'student_placement_desktop'));
 
+    await clickSelector(cdp, 'nav.nav button[data-nav="engines"]');
+    await waitForSelector(cdp, 'button[data-action="care-sample-plan"]');
+    await clickSelector(cdp, 'button[data-action="care-sample-plan"]');
+    await waitForSelector(cdp, 'button[data-action="care-decide"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'student_engines_rise_desktop'));
+
+    await clickSelector(cdp, 'nav.nav button[data-nav="ai-gov"]');
+    await waitForSelector(cdp, 'button[data-action="agent-preview-a0"]');
+    await clickSelector(cdp, 'button[data-action="agent-preview-a0"]');
+    await waitForSelector(cdp, 'button[data-action="verify-ui10-blocked"]');
+    await clickSelector(cdp, 'button[data-action="verify-ui10-blocked"]');
+    await delay(250);
+    a11yAudits.push(await runA11yAudit(cdp, 'student_ai_governance_desktop'));
+
     // Responsive mobile viewport test (390x844)
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await delay(150);

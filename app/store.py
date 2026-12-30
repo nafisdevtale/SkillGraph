@@ -65,6 +65,16 @@ _PG_TABLES_WITH_ID = frozenset({
     "workflow_escalations",
     "learning_recommendation_decisions",
     "intelligence_snapshots",
+    "ucev_cacg_nodes",
+    "ucev_cacg_edges",
+    "ucev_contradictions",
+    "care_plans",
+    "fair_evaluations",
+    "rise_facilities",
+    "rise_reservations",
+    "rise_execution_proofs",
+    "engine_handoff_events",
+    "agent_invocations",
 })
 _INSERT_INTO_RE = re.compile(r"^\s*INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([a-zA-Z0-9_.]+)", re.IGNORECASE)
 
@@ -149,6 +159,9 @@ _TENANT_SCOPED_PG_TABLES = (
     "consent_history", "mocks", "mock_reviews", "audit_events", "idempotency_records",
     "reviewer_coi_declarations", "student_experiences", "mentor_assignments", "workflow_escalations",
     "learning_recommendation_decisions", "intelligence_snapshots",
+    "ucev_cacg_nodes", "ucev_cacg_edges", "ucev_contradictions", "care_plans", "fair_evaluations",
+    "rise_facilities", "rise_reservations", "rise_execution_proofs",
+    "engine_handoff_events", "agent_invocations",
 )
 
 

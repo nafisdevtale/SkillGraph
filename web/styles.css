@@ -22,4 +22,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .tag.fresh{color:#9ef0db;border-color:#2f9e86;background:#0e2c2b}
 .tag.expiring-soon,.tag.unresolved,.tag.suppressed,.tag.dismissed{color:#ffd8a8;border-color:#a86b24;background:#2f200e}
 .tag.accepted,.tag.consistent{color:#9ef0db;border-color:#2f9e86;background:#0e2c2b}
+.tag.mandatorily-disabled,.tag.safety-hold,.tag.open,.tag.rejected,.tag.cancelled{color:#ffb4b4;border-color:#b84b4b;background:#311416}
+.tag.available,.tag.feasible,.tag.confirmed-reserved,.tag.resolved,.tag.current{color:#9ef0db;border-color:#2f9e86;background:#0e2c2b}
+.tag.held,.tag.contract-ready-disabled-by-default,.tag.unavailable-deterministic-fallback-active,.tag.unknown,.tag.expired{color:#ffd8a8;border-color:#a86b24;background:#2f200e}
 @media(max-width:900px){.match-grid,.readiness-grid{grid-template-columns:1fr}}

@@ -772,7 +772,7 @@ def test_aud11_migration_013_fresh_install_and_mentor_feedback_trigger(monkeypat
         db_path = _make_sqlite_env(monkeypatch, folder)
         with store.connection(tenant_id=1) as c:
             applied = [m["version"] for m in migrations.get_applied_migrations(c)]
-            assert applied == list(range(1, 14))
+            assert applied == list(range(1, len(migrations.MIGRATIONS) + 1))
             assert [r[0] for r in c.execute("PRAGMA integrity_check").fetchall()] == ["ok"]
             assert len(c.execute("PRAGMA foreign_key_check").fetchall()) == 0
 

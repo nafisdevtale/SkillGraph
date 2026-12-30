@@ -33,6 +33,8 @@ from starlette.concurrency import run_in_threadpool
 
 from . import intelligence as intel
 from . import store
+from .routes_agents import register_agents_routes
+from .routes_engines import register_engines_routes
 from .config import load_settings, validate_production_config
 from .migrations import MIGRATIONS, get_applied_migrations
 from .security import (
@@ -1287,6 +1289,13 @@ def health():
         "ai_model_in_use": False,
         "agents_implemented": False,
         "ai_status": "disabled_not_implemented",
+        "advisory_agent_contracts_ready": True,
+        "ai_inference_enabled": cfg.enable_ai_inference,
+        "autonomous_agents_active": False,
+        "four_engines_active": True,
+        "a7_status": "MANDATORILY_DISABLED",
+        "ui_10_status": "FAIL_CLOSED",
+        "conf_14_status": "OPEN_DECISION",
     }
 
 
@@ -1643,6 +1652,12 @@ def privacy_notice():
         "ai_model_in_use": False,
         "agents_implemented": False,
         "a7_status": "MANDATORILY_DISABLED",
+        "advisory_agent_contracts_ready": True,
+        "ai_inference_enabled": cfg.enable_ai_inference,
+        "autonomous_agents_active": False,
+        "four_engines_active": True,
+        "ui_10_status": "FAIL_CLOSED",
+        "conf_14_status": "OPEN_DECISION",
         "minor_dpdp_status": "PENDING_QUALIFIED_LEGAL_AND_GUARDIAN_REVIEW",
         "legal_signoff_status": "PENDING_DECISION",
         "data_rights": [
@@ -8590,3 +8605,7 @@ def list_intelligence_snapshots(
             ).fetchall()
         ]
     return {"snapshots": rows}
+
+
+register_engines_routes(app, principal, role_check)
+register_agents_routes(app, principal, role_check)
