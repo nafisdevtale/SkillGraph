@@ -434,10 +434,24 @@ async function main() {
     await clickSelector(cdp, 'form[data-form="claim-skill"] button[type="submit"]');
     await delay(350);
 
-    await setValue(cdp, 'form[data-form="add-experience"] input[name="title"]', 'Synthetic Queue Capstone');
-    await setValue(cdp, 'form[data-form="add-experience"] input[name="organization"]', 'Northstar Lab');
-    await clickSelector(cdp, 'form[data-form="add-experience"] button[type="submit"]');
+    // Verify exact 5 experience categories (AUD-03) and submit EVERY supported category
+    const expOptions = await cdp.eval(`[...document.querySelectorAll('form[data-form="add-experience"] select[name="kind"] option')].map(o => o.value)`);
+    const expectedExpOptions = ['project', 'internship', 'research', 'work', 'leadership'];
+    if (JSON.stringify(expOptions) !== JSON.stringify(expectedExpOptions)) {
+      throw new Error(`Experience category mismatch: got ${JSON.stringify(expOptions)}`);
+    }
+    for (const kind of expectedExpOptions) {
+      await setValue(cdp, 'form[data-form="add-experience"] select[name="kind"]', kind);
+      await setValue(cdp, 'form[data-form="add-experience"] input[name="title"]', `Synthetic ${kind} entry`);
+      await setValue(cdp, 'form[data-form="add-experience"] input[name="organization"]', 'Northstar Lab');
+      await clickSelector(cdp, 'form[data-form="add-experience"] button[type="submit"]');
+      await delay(250);
+    }
     await waitForSelector(cdp, 'button[data-action="delete-experience"]');
+    const expCountText = await cdp.eval(`document.querySelectorAll('button[data-action="delete-experience"]').length`);
+    if (expCountText < 5) {
+      throw new Error(`Expected >= 5 experience entries after submitting all categories, got ${expCountText}`);
+    }
     a11yAudits.push(await runA11yAudit(cdp, 'student_passport_desktop'));
     await setValue(cdp, 'form[data-form="evidence"] input[name="skill"]', 'SQL');
     await setValue(cdp, 'form[data-form="evidence"] input[name="title"]', 'Indexed Postgres Query Project');
@@ -613,11 +627,37 @@ async function main() {
     await waitForSelector(cdp, 'form[data-form="filter-reviews"]');
     a11yAudits.push(await runA11yAudit(cdp, 'officer_reviews_desktop'));
 
-    // Drives view + eligibility roster + metadata edit + stale-write concurrency conflict (412 Precondition Failed in UI)
+    // Drives view + eligibility roster + metadata edit refreshes open roster (AUD-13) + stale-write concurrency conflict (412 Precondition Failed in UI)
     await clickSelector(cdp, 'nav.nav button[data-nav="drives"]');
     await waitForSelector(cdp, 'form[data-form="rules"][data-id="1"]');
     await clickSelector(cdp, 'button[data-action="view-drive-roster"][data-id="1"]');
     await waitForSelector(cdp, 'button[data-action="close-drive-roster"]');
+    await setValue(cdp, 'form[data-form="edit-job"][data-id="1"] input[name="title"]', 'Backend Engineer (Refreshed)');
+    await clickSelector(cdp, 'form[data-form="edit-job"][data-id="1"] button[type="submit"]');
+    await cdp.eval(`new Promise((resolve, reject) => {
+      const end = Date.now() + 6000;
+      const tick = () => {
+        if (document.body.innerText.includes('Requirement coverage & explainable matches') && document.body.innerText.includes('Backend Engineer (Refreshed)')) return resolve();
+        if (Date.now() > end) return reject(new Error('Drive roster did not refresh after edit-job mutation'));
+        setTimeout(tick, 100);
+      };
+      tick();
+    })`);
+    // Check mentor-feedback preserves Student Structured Readiness Indicators (AUD-10)
+    await clickSelector(cdp, 'nav.nav button[data-nav="students"]');
+    await waitForSelector(cdp, 'button[data-action="open-mentor-student"][data-id="1"]');
+    await clickSelector(cdp, 'button[data-action="open-mentor-student"][data-id="1"]');
+    await waitForSelector(cdp, 'form[data-form="mentor-feedback"]');
+    await setValue(cdp, 'form[data-form="mentor-feedback"] input[name="feedback"]', 'Officer continuity note verified.');
+    await setValue(cdp, 'form[data-form="mentor-feedback"] input[name="override_reason"]', 'E2E continuity override check.');
+    await clickSelector(cdp, 'form[data-form="mentor-feedback"] button[type="submit"]');
+    await delay(400);
+    const dossierAfterFb = await cdp.eval(`document.body.innerText`);
+    if (!dossierAfterFb.includes('Student Structured Readiness Indicators')) {
+      throw new Error('Readiness panel vanished after saving mentor feedback (AUD-10 regression)');
+    }
+    await clickSelector(cdp, 'nav.nav button[data-nav="drives"]');
+    await waitForSelector(cdp, 'form[data-form="rules"][data-id="1"]');
     a11yAudits.push(await runA11yAudit(cdp, 'officer_drives_desktop'));
 
     const offLogin = await fetch(`${baseUrl}/api/auth/login`, {
@@ -767,6 +807,9 @@ async function main() {
         student_structured_readiness_no_composite_pct: true,
         student_recommendations_accept_dismiss: true,
         student_skill_graph_experiences_claim_profile: true,
+        student_all_5_experience_categories: true,
+        officer_mentor_feedback_preserves_readiness: true,
+        officer_drive_roster_refreshes_on_edit: true,
         student_inline_appeal_no_prompt: cdp.dialogs.length === 0,
         student_overview_notifications_navigation: hasNotifGoto,
         student_role_scoped_practice_track_switch: true,

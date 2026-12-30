@@ -32,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EVIDENCE = ROOT / "docs" / "FINAL_RELEASE_GATE_MATRIX.json"
-AUTHORITATIVE_MILESTONE = "M9"
+AUTHORITATIVE_MILESTONES = ("M9", "Batch 7.1")
 MAX_ALLOWED_AGE_DAYS = 30
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 
@@ -284,9 +284,9 @@ def ensure_authoritative_evidence(evidence_path: Path, data: dict) -> None:
             f"Superseded or non-authoritative evidence rejected ({evidence_path}); "
             f"only authoritative matrix {DEFAULT_EVIDENCE.relative_to(ROOT)} is permitted"
         )
-    if data.get("milestone") != AUTHORITATIVE_MILESTONE:
+    if data.get("milestone") not in AUTHORITATIVE_MILESTONES:
         raise ValueError(
-            f"Superseded evidence milestone rejected: expected {AUTHORITATIVE_MILESTONE!r}, "
+            f"Superseded evidence milestone rejected: expected one of {AUTHORITATIVE_MILESTONES!r}, "
             f"got {data.get('milestone')!r}"
         )
 

@@ -347,6 +347,7 @@ CREATE TABLE IF NOT EXISTS learning_actions (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (tenant_id, id),
+    CHECK (mentor_feedback_by IS NULL OR mentor_feedback_by <> user_id),
     FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
     FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
     FOREIGN KEY (tenant_id, mentor_feedback_by) REFERENCES users(tenant_id, id)
@@ -648,6 +649,7 @@ CREATE TABLE IF NOT EXISTS student_experiences (
     project_url      TEXT NOT NULL DEFAULT '',
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (end_date IS NULL OR start_date IS NULL OR end_date >= start_date),
     UNIQUE (tenant_id, id),
     FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
 );

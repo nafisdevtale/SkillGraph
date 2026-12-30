@@ -442,7 +442,7 @@ def test_postgres_pool_isolation_timeouts_rollback_and_rls_adversarial(monkeypat
         store.init_db()
 
         try:
-            # 1) All 27 tenant-scoped tables must have ENABLE + FORCE RLS active
+            # 1) All 29 tenant-scoped tables must have ENABLE + FORCE RLS active
             rd = store.check_db_readiness()
             assert rd["rls_active"] is True
             assert rd["rls_tables_verified"] == rd["rls_tables_expected"] == 29

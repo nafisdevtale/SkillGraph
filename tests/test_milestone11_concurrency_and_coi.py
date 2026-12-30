@@ -584,6 +584,7 @@ def test_migration_009_upgrade_from_008_preserves_existing_rows():
             "010_shared_rate_limits_and_storage_meta",
             "011_product_completion_and_workflows",
             "012_product_intelligence_layer",
+            "013_security_privacy_integrity_remediation",
         ]
         job_row = conn.execute("SELECT rule_version, row_version FROM jobs WHERE id=1").fetchone()
         assert job_row["rule_version"] == 3

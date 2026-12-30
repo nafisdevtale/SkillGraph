@@ -511,15 +511,29 @@ def load_tenant_snapshot(c, tenant_id: int, now_iso: str) -> dict[str, Any]:
         ).fetchall()
     ]
 
-    # Strictly counts only — confidential COI rationale is never selected
+    # Strictly counts & student mapping only — confidential COI rationale is never selected
     coi_counts_by_rev: dict[int, int] = {}
+    coi_student_by_id: dict[int, int] = {}
     for cr in c.execute(
-        "SELECT reviewer_id, declaration_status FROM reviewer_coi_declarations WHERE tenant_id=?",
+        "SELECT id, reviewer_id, student_id, declaration_status FROM reviewer_coi_declarations WHERE tenant_id=?",
         (tenant_id,),
     ).fetchall():
+        coi_student_by_id[int(cr["id"])] = int(cr["student_id"])
         if cr["declaration_status"] in ("conflict_declared", "review_declined", "reassigned_pending", "reassigned"):
             rid = int(cr["reviewer_id"])
             coi_counts_by_rev[rid] = coi_counts_by_rev.get(rid, 0) + 1
+
+    experiences_by_uid: dict[int, list[dict[str, Any]]] = {}
+    for r in c.execute(
+        "SELECT * FROM student_experiences WHERE tenant_id=? "
+        "ORDER BY COALESCE(start_date, created_at) DESC, id DESC",
+        (tenant_id,),
+    ).fetchall():
+        uid = int(r["user_id"])
+        if uid in active_ids:
+            d = _as_dict(r)
+            d["skills_used"] = _parse_json(d.get("skills_used_json"), [])
+            experiences_by_uid.setdefault(uid, []).append(d)
 
     learning_actions = [
         _as_dict(r)
@@ -541,7 +555,7 @@ def load_tenant_snapshot(c, tenant_id: int, now_iso: str) -> dict[str, Any]:
     schedules = [
         _as_dict(r)
         for r in c.execute(
-            "SELECT stage_type, completion_status, notification_status, interview_outcome, job_id "
+            "SELECT user_id, stage_type, completion_status, notification_status, interview_outcome, job_id "
             "FROM placement_schedules WHERE tenant_id=?",
             (tenant_id,),
         ).fetchall()
@@ -551,7 +565,7 @@ def load_tenant_snapshot(c, tenant_id: int, now_iso: str) -> dict[str, Any]:
     offers = [
         _as_dict(r)
         for r in c.execute(
-            "SELECT opportunity_kind, offer_status, outcome_status, job_id "
+            "SELECT user_id, opportunity_kind, offer_status, outcome_status, job_id "
             "FROM placement_offers WHERE tenant_id=?",
             (tenant_id,),
         ).fetchall()
@@ -559,15 +573,17 @@ def load_tenant_snapshot(c, tenant_id: int, now_iso: str) -> dict[str, Any]:
 
     appeals = [
         _as_dict(r)
-        for r in c.execute("SELECT state, job_id FROM appeals WHERE tenant_id=?", (tenant_id,)).fetchall()
+        for r in c.execute("SELECT user_id, state, job_id FROM appeals WHERE tenant_id=?", (tenant_id,)).fetchall()
     ]
 
-    open_escalations = int(
-        c.execute(
-            "SELECT COUNT(*) AS n FROM workflow_escalations WHERE tenant_id=? AND status IN ('open','in_review')",
+    open_escalation_rows = [
+        _as_dict(r)
+        for r in c.execute(
+            "SELECT id, raised_by, target_type, target_id, status FROM workflow_escalations "
+            "WHERE tenant_id=? AND status IN ('open','in_review')",
             (tenant_id,),
-        ).fetchone()["n"]
-    )
+        ).fetchall()
+    ]
 
     return {
         "tenant_id": tenant_id,
@@ -576,16 +592,19 @@ def load_tenant_snapshot(c, tenant_id: int, now_iso: str) -> dict[str, Any]:
         "profiles_by_uid": profiles_by_uid,
         "claims_by_uid": claims_by_uid,
         "evidences_by_uid": evidences_by_uid,
+        "experiences_by_uid": experiences_by_uid,
         "all_evidences": all_evidences,
         "jobs": jobs,
         "reviewers": reviewers,
         "coi_counts_by_rev": coi_counts_by_rev,
+        "coi_student_by_id": coi_student_by_id,
         "learning_actions": learning_actions,
         "applications": applications,
         "schedules": schedules,
         "offers": offers,
         "appeals": appeals,
-        "open_escalations": open_escalations,
+        "open_escalation_rows": open_escalation_rows,
+        "open_escalations": len(open_escalation_rows),
     }
 
 
@@ -833,22 +852,25 @@ def evaluate_eligibility_core(
     req_skill_levels = job.get("required_skill_levels") or {}
     req_skill_levels_ci = {_skill_key(k): v for k, v in req_skill_levels.items()}
     unresolved_level_requirements: list[dict[str, Any]] = []
+    unresolved_level_skills: list[str] = []
 
     for req_skill in job["required_skills"]:
         entry = skill_by_key.get(_skill_key(req_skill))
         state = entry["state"] if entry else "missing"
         req_level = req_skill_levels_ci.get(_skill_key(req_skill), "verified")
         if req_level != "verified":
-            # CONF-14 / M5-DEF-01: No approved rubric-to-level equivalence contract exists; fail closed.
+            # CONF-14 / M5-DEF-01 / AUD-07: No approved rubric-to-level equivalence contract exists; fail closed.
+            # Never mark an unresolved non-verified level requirement as verified_matched or satisfied.
             has_unknown_criterion = True
+            unresolved_level_skills.append(req_skill)
             unresolved_level_requirements.append({
                 "skill": req_skill,
                 "requested_level": req_level,
-                "reason": "No approved rubric-to-level equivalence contract exists (CONF-14 OPEN_DECISION)",
+                "current_state": state,
+                "status": "unresolved_competency_level",
+                "reason": "No approved rubric-to-level equivalence contract exists (CONF-14 OPEN_DECISION; UNRESOLVED_FAIL_CLOSED)",
             })
-            if state == "verified":
-                verified_matched.append(req_skill)
-            else:
+            if state != "verified":
                 missing.append(req_skill)
                 if state == "evidence-linked":
                     evidence_linked_pending.append(req_skill)
@@ -860,7 +882,7 @@ def evaluate_eligibility_core(
                     missing_unclaimed.append(req_skill)
             expl = (
                 f"Competency level '{req_level}' for '{req_skill}' cannot be deterministically evaluated "
-                "without an approved rubric-to-level contract (manual officer review required)."
+                "without an approved rubric-to-level contract (CONF-14 OPEN_DECISION; manual officer review required)."
             )
             criteria.append({
                 "criterion": f"skill:{req_skill}",
@@ -923,6 +945,7 @@ def evaluate_eligibility_core(
         "criteria": criteria,
         "skill_breakdown": {
             "verified_matched": verified_matched,
+            "unresolved_level": unresolved_level_skills,
             "evidence_linked_pending": evidence_linked_pending,
             "claimed_unverified": claimed_unverified,
             "expired_needs_reverification": expired_needs_reverification,
@@ -1415,12 +1438,14 @@ def analyze_skill_gaps(
             tax = _taxonomy_meta_for_skill(req_skill, skill_domain_fn)
 
             if req_level != "verified":
+                # AUD-07: Fail closed consistently across eligibility, gaps, and placement matching.
                 ur = {
                     "job_id": job["id"],
                     "drive": f"{job['company']} · {job['title']}",
                     "skill": req_skill,
                     "requested_level": req_level,
                     "current_state": state,
+                    "status": "unresolved_competency_level",
                     "reason": (
                         f"Level '{req_level}' cannot be evaluated without an approved rubric-to-level "
                         "contract (CONF-14 OPEN_DECISION; UNRESOLVED_FAIL_CLOSED)."
@@ -1428,8 +1453,25 @@ def analyze_skill_gaps(
                 }
                 unresolved_reqs.append(ur)
                 agg_unresolved.append(ur)
+                gap_details.append({
+                    "skill": req_skill,
+                    "domain": tax["category"],
+                    "state": state,
+                    "requested_level": req_level,
+                    "gap_type": "unresolved_competency_level",
+                    "affects_eligibility": True,
+                    "explanation": (
+                        f"Base skill state is '{state}', but requested level '{req_level}' cannot be "
+                        "deterministically evaluated without an approved rubric-to-level equivalence contract "
+                        "(CONF-14 OPEN_DECISION; UNRESOLVED_FAIL_CLOSED)."
+                    ),
+                    "recommended_next_action": (
+                        "Awaiting authorized competency-level rubric equivalence contract (manual officer review required)."
+                    ),
+                })
+                continue
 
-            if state == "verified" and req_level == "verified":
+            if state == "verified":
                 supported_skills.append(req_skill)
                 agg_supported.add(req_skill)
                 gap_details.append({
@@ -1662,11 +1704,15 @@ def evaluate_placement_match(
     skill_by_key = {_skill_key(s["name"]): s for s in skills}
 
     ev_by_id = {int(e["id"]): e for e in bundle["evidences"]}
+    req_levels_ci = {_skill_key(k): v for k, v in (job.get("required_skill_levels") or {}).items()}
     evidence_refs: list[dict[str, Any]] = []
     req_skill_rows: list[dict[str, Any]] = []
     for req_sk in job["required_skills"]:
-        sk_entry = skill_by_key.get(_skill_key(req_sk))
+        sk_k = _skill_key(req_sk)
+        sk_entry = skill_by_key.get(sk_k)
         ev_ids = sk_entry["evidence_ids"] if sk_entry else []
+        req_level = req_levels_ci.get(sk_k, "verified")
+        state_val = sk_entry["state"] if sk_entry else "missing"
         verified_ids = [
             eid for eid in ev_ids
             if eid in ev_by_id and ev_by_id[eid].get("status") == "verified"
@@ -1682,10 +1728,17 @@ def evaluate_placement_match(
                 "expires_at": ev.get("expires_at"),
                 "rubric_code": ev.get("rubric_code") or "practical_competency_v1",
             })
+        req_status = (
+            "unresolved_competency_level"
+            if req_level != "verified"
+            else ("satisfied" if state_val == "verified" else "unmet")
+        )
         req_skill_rows.append({
             "skill": req_sk,
             "domain": skill_domain_fn(req_sk),
-            "state": sk_entry["state"] if sk_entry else "missing",
+            "state": state_val,
+            "requested_level": req_level,
+            "requirement_status": req_status,
             "sufficiency_indicator": sk_entry["sufficiency_indicator"] if sk_entry else "unsubstantiated_claim",
             "freshness_status": sk_entry["freshness_status"] if sk_entry else "not_applicable",
             "verified_evidence_ids": verified_ids,
@@ -1741,9 +1794,13 @@ def evaluate_placement_match(
         "evidence_backed_skill_alignment": {
             "required_count": len(job["required_skills"]),
             "verified_supported_count": len(dr_gap.get("supported_skills", [])),
+            "unresolved_level_count": len(dr_gap.get("unresolved_competency_requirements", [])),
             "skills": req_skill_rows,
             "evidence_references": evidence_refs,
-            "note": "Counts only unexpired, independently human-verified evidence. Unweighted and unranked.",
+            "note": (
+                "Counts only unexpired, independently human-verified evidence whose requirement level is resolved. "
+                "Unresolved CONF-14 levels are excluded from verified_supported_count. Unweighted and unranked."
+            ),
         },
         "skill_gap_analysis": {
             "supported_skills": dr_gap.get("supported_skills", []),
@@ -1934,10 +1991,136 @@ def build_student_readiness(
 
 # ---------- 7. Institutional Placement Intelligence ----------
 
-def _suppress_count(n: int, threshold: int = SMALL_GROUP_SUPPRESSION_THRESHOLD) -> dict[str, Any]:
+def _suppress_count(
+    n: int,
+    threshold: int = SMALL_GROUP_SUPPRESSION_THRESHOLD,
+    *,
+    complementary: bool = False,
+) -> dict[str, Any]:
+    if complementary and n > 0:
+        return {
+            "count": None,
+            "suppressed": True,
+            "complementary_suppression": True,
+            "display": "Suppressed (complementary)",
+        }
     if 0 < n < threshold:
-        return {"count": None, "suppressed": True, "display": f"<{threshold} (suppressed)"}
-    return {"count": n, "suppressed": False, "display": str(n)}
+        return {
+            "count": None,
+            "suppressed": True,
+            "complementary_suppression": False,
+            "display": f"<{threshold} (suppressed)",
+        }
+    return {
+        "count": n,
+        "suppressed": False,
+        "complementary_suppression": False,
+        "display": str(n),
+    }
+
+
+def _suppress_int(
+    n: int,
+    force_suppress: bool = False,
+    threshold: int = SMALL_GROUP_SUPPRESSION_THRESHOLD,
+) -> int | None:
+    """Return 0 for exact zero, None for suppressed non-zero count, else n."""
+    if n == 0:
+        return 0
+    if force_suppress or n < threshold:
+        return None
+    return n
+
+
+def _suppress_nonzero_dict(d: dict[str, int], force_suppress: bool) -> dict[str, int | None]:
+    if not force_suppress:
+        return dict(d)
+    return {k: (0 if v == 0 else None) for k, v in d.items()}
+
+
+def _apply_subgroup_suppression(
+    groups_map: dict[str, list[dict[str, Any]]],
+    skills_by_sid: dict[int, list[dict[str, Any]]],
+    *,
+    force_all: bool,
+    threshold: int = SMALL_GROUP_SUPPRESSION_THRESHOLD,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Build subgroup rows with primary (<threshold) and complementary secondary suppression."""
+    rows: list[dict[str, Any]] = []
+    for label, members in sorted(groups_map.items()):
+        n = len(members)
+        ver_cnt = sum(
+            1 for m in members
+            if any(s["state"] == "verified" for s in skills_by_sid[int(m["id"])])
+        )
+        rows.append({"group": label, "_n": n, "_v": ver_cnt})
+
+    comp_applied = False
+    if force_all:
+        out = []
+        for r in rows:
+            sup_n = _suppress_count(r["_n"], threshold, complementary=True) if r["_n"] > 0 else _suppress_count(0, threshold)
+            if r["_n"] > 0:
+                sup_n["complementary_suppression"] = False
+                sup_n["display"] = f"<{threshold} (suppressed)"
+            sup_v = _suppress_count(r["_v"], threshold, complementary=True) if r["_v"] > 0 else _suppress_count(0, threshold)
+            if r["_v"] > 0:
+                sup_v["complementary_suppression"] = False
+                sup_v["display"] = f"<{threshold} (suppressed)"
+            out.append({"group": r["group"], "students": sup_n, "students_with_verified_skill": sup_v})
+        return out, False
+
+    # Step A: primary suppression on student counts
+    for r in rows:
+        r["students"] = _suppress_count(r["_n"], threshold)
+        if r["students"]["suppressed"]:
+            r["students_with_verified_skill"] = {
+                "count": None,
+                "suppressed": True,
+                "complementary_suppression": False,
+                "display": f"<{threshold} (suppressed)",
+            }
+        else:
+            r["students_with_verified_skill"] = _suppress_count(r["_v"], threshold)
+            # Prevent complement subtraction: n - ver_cnt in (0, threshold) reveals 1..2 unverified students
+            diff = r["_n"] - r["_v"]
+            if not r["students_with_verified_skill"]["suppressed"] and 0 < diff < threshold:
+                r["students_with_verified_skill"] = {
+                    "count": None,
+                    "suppressed": True,
+                    "complementary_suppression": True,
+                    "display": "Suppressed (complement <3)",
+                }
+                comp_applied = True
+
+    # Step B: complementary suppression if exactly 1 non-zero student-count group is suppressed
+    primary_n_sup = [r for r in rows if r["students"]["suppressed"]]
+    unsup_n_nonzero = [r for r in rows if not r["students"]["suppressed"] and r["_n"] > 0]
+    if len(primary_n_sup) == 1 and unsup_n_nonzero:
+        victim = min(unsup_n_nonzero, key=lambda r: (r["_n"], r["group"]))
+        victim["students"] = _suppress_count(victim["_n"], threshold, complementary=True)
+        if victim["_v"] > 0:
+            victim["students_with_verified_skill"] = _suppress_count(victim["_v"], threshold, complementary=True)
+        comp_applied = True
+
+    # Step C: complementary suppression on students_with_verified_skill across remaining unsuppressed groups
+    open_v_rows = [r for r in rows if not r["students"]["suppressed"]]
+    sup_v_rows = [r for r in open_v_rows if r["students_with_verified_skill"]["suppressed"]]
+    unsup_v_nonzero = [r for r in open_v_rows if not r["students_with_verified_skill"]["suppressed"] and r["_v"] > 0]
+    if len(sup_v_rows) == 1 and unsup_v_nonzero:
+        victim_v = min(unsup_v_nonzero, key=lambda r: (r["_v"], r["group"]))
+        victim_v["students_with_verified_skill"] = _suppress_count(victim_v["_v"], threshold, complementary=True)
+        comp_applied = True
+
+    out = [
+        {
+            "group": r["group"],
+            "students": r["students"],
+            "students_with_verified_skill": r["students_with_verified_skill"],
+        }
+        for r in rows
+    ]
+    return out, comp_applied
 
 
 def build_institutional_intelligence(
@@ -1986,6 +2169,8 @@ def build_institutional_intelligence(
         )
     ]
     filtered_student_ids = {int(s["id"]) for s in students_rows}
+    cohort_n = len(students_rows)
+    cohort_suppressed = 0 < cohort_n < SMALL_GROUP_SUPPRESSION_THRESHOLD
     jobs_list = [j for j in all_jobs if f_job_id is None or int(j["id"]) == int(f_job_id)]
 
     skill_state_counts = {"claimed": 0, "evidence-linked": 0, "verified": 0, "expired": 0}
@@ -2025,20 +2210,40 @@ def build_institutional_intelligence(
         rc = er.get("rubric_code") or "practical_competency_v1"
         ev_by_rubric[rc] = ev_by_rubric.get(rc, 0) + 1
 
+    ev_unique_students = len({int(e["user_id"]) for e in ev_rows})
+    evidence_filter_suppressed = bool(
+        (f_cat or f_ev_status) and 0 < ev_unique_students < SMALL_GROUP_SUPPRESSION_THRESHOLD
+    )
+    skill_matched_students = (
+        sum(
+            1 for st in students_rows
+            if any((s["domain"] or "General / Custom").casefold() == f_cat.casefold() for s in skills_by_sid[int(st["id"])])
+        )
+        if f_cat
+        else cohort_n
+    )
+    skill_filter_suppressed = bool(f_cat and 0 < skill_matched_students < SMALL_GROUP_SUPPRESSION_THRESHOLD)
+    suppress_ev_section = cohort_suppressed or evidence_filter_suppressed
+    suppress_skill_section = cohort_suppressed or skill_filter_suppressed
+
     coi_counts_by_rev = snapshot["coi_counts_by_rev"]
     workload = []
     for rv in snapshot["reviewers"]:
         rid = int(rv["id"])
         if is_reviewer and rid != viewer_id:
             continue
+        assigned_p = sum(1 for er in ev_rows if er["status"] == "submitted" and er.get("assigned_reviewer_id") == rid)
+        ver_c = sum(1 for er in ev_rows if er["status"] == "verified" and er.get("verified_by") == rid)
+        rej_c = sum(1 for er in ev_rows if er["status"] == "rejected" and er.get("verified_by") == rid)
+        coi_c = coi_counts_by_rev.get(rid, 0)
         workload.append({
             "reviewer_id": rid,
             "reviewer_name": rv["name"],
             "role": rv["role"],
-            "assigned_pending": sum(1 for er in ev_rows if er["status"] == "submitted" and er.get("assigned_reviewer_id") == rid),
-            "verified_count": sum(1 for er in ev_rows if er["status"] == "verified" and er.get("verified_by") == rid),
-            "rejected_count": sum(1 for er in ev_rows if er["status"] == "rejected" and er.get("verified_by") == rid),
-            "coi_declarations_count": coi_counts_by_rev.get(rid, 0),
+            "assigned_pending": _suppress_int(assigned_p, force_suppress=True) if suppress_ev_section else assigned_p,
+            "verified_count": _suppress_int(ver_c, force_suppress=True) if suppress_ev_section else ver_c,
+            "rejected_count": _suppress_int(rej_c, force_suppress=True) if suppress_ev_section else rej_c,
+            "coi_declarations_count": _suppress_int(coi_c, force_suppress=True) if suppress_ev_section else coi_c,
         })
 
     la_by_skill: dict[str, int] = {}
@@ -2105,10 +2310,57 @@ def build_institutional_intelligence(
             "role_type": rt,
             "drives": rc["drives"],
             "required_skills": req_set,
-            "students_meeting_all_verified_skills": full_matches,
-            "cohort_size": len(students_rows),
-            "coverage_ratio": round(full_matches / len(students_rows), 4) if students_rows else None,
+            "students_meeting_all_verified_skills": (
+                _suppress_int(full_matches, force_suppress=True) if cohort_suppressed else full_matches
+            ),
+            "cohort_size": None if cohort_suppressed else cohort_n,
+            "coverage_ratio": (
+                None if (cohort_suppressed or not cohort_n) else round(full_matches / cohort_n, 4)
+            ),
         })
+
+    # Build lookup maps for escalation filtering (AUD-06)
+    ev_user_by_id = {int(e["id"]): int(e["user_id"]) for e in snapshot["all_evidences"]}
+    app_user_job_by_id = {int(a["id"]): (int(a["user_id"]), int(a["job_id"])) for a in snapshot["applications"]}
+    coi_student_by_id = snapshot.get("coi_student_by_id") or {}
+    student_filter_active = bool(f_branch or f_grad is not None)
+
+    filtered_open_escalations = 0
+    for esc in snapshot.get("open_escalation_rows", []):
+        tt = esc.get("target_type")
+        tid = int(esc.get("target_id") or 0)
+        if tt == "student":
+            if f_job_id is not None:
+                continue
+            if tid not in filtered_student_ids:
+                continue
+        elif tt == "drive":
+            if f_job_id is not None and tid != int(f_job_id):
+                continue
+            if student_filter_active:
+                continue
+        elif tt == "evidence":
+            if f_job_id is not None:
+                continue
+            ev_uid = ev_user_by_id.get(tid)
+            if ev_uid is None or ev_uid not in filtered_student_ids:
+                continue
+        elif tt == "application":
+            aj = app_user_job_by_id.get(tid)
+            if aj is None:
+                continue
+            a_uid, a_jid = aj
+            if a_uid not in filtered_student_ids:
+                continue
+            if f_job_id is not None and a_jid != int(f_job_id):
+                continue
+        elif tt == "coi":
+            if f_job_id is not None:
+                continue
+            c_uid = coi_student_by_id.get(tid)
+            if student_filter_active and (c_uid is None or c_uid not in filtered_student_ids):
+                continue
+        filtered_open_escalations += 1
 
     drive_reports: list[dict[str, Any]] = []
     drive_requirement_coverage: list[dict[str, Any]] = []
@@ -2165,24 +2417,33 @@ def build_institutional_intelligence(
                 "title": j["title"],
                 "state": j["state"],
                 "opportunity_kind": j.get("opportunity_kind") or "full_time",
-                "eligible_count": elig_n,
-                "ineligible_count": counts["ineligible"],
-                "unknown_pending_verification_count": counts["unknown_pending_verification"],
-                "applications_count": len(j_apps),
-                "application_conversion_rate": round(len(j_apps) / elig_n, 4) if elig_n > 0 else None,
-                "failing_criteria_counts": failing_reasons,
+                "eligible_count": _suppress_int(elig_n, force_suppress=True) if cohort_suppressed else elig_n,
+                "ineligible_count": _suppress_int(counts["ineligible"], force_suppress=True) if cohort_suppressed else counts["ineligible"],
+                "unknown_pending_verification_count": (
+                    _suppress_int(counts["unknown_pending_verification"], force_suppress=True)
+                    if cohort_suppressed
+                    else counts["unknown_pending_verification"]
+                ),
+                "applications_count": _suppress_int(len(j_apps), force_suppress=True) if cohort_suppressed else len(j_apps),
+                "application_conversion_rate": (
+                    None if (cohort_suppressed or elig_n <= 0) else round(len(j_apps) / elig_n, 4)
+                ),
+                "failing_criteria_counts": _suppress_nonzero_dict(failing_reasons, cohort_suppressed),
             })
             drive_requirement_coverage.append({
                 "job_id": j["id"],
                 "drive": f"{j['company']} · {j['title']}",
-                "cohort_size": len(students_rows),
-                "per_skill_verified_counts": skill_ver_counts,
+                "cohort_size": None if cohort_suppressed else cohort_n,
+                "per_skill_verified_counts": _suppress_nonzero_dict(skill_ver_counts, cohort_suppressed),
                 "unresolved_level_requirements_count": sum(
                     1 for lv in (j.get("required_skill_levels") or {}).values() if lv != "verified"
                 ),
             })
 
+        # AUD-06: Filter schedules, offers, and appeals by BOTH filtered_student_ids and job_id
         for sr in snapshot["schedules"]:
+            if int(sr["user_id"]) not in filtered_student_ids:
+                continue
             if f_job_id is not None and int(sr["job_id"]) != int(f_job_id):
                 continue
             it = interview_by_type.setdefault(
@@ -2198,6 +2459,8 @@ def build_institutional_intelligence(
                 it[out_k] += 1
 
         for ofr in snapshot["offers"]:
+            if int(ofr["user_id"]) not in filtered_student_ids:
+                continue
             if f_job_id is not None and int(ofr["job_id"]) != int(f_job_id):
                 continue
             bucket = offer_summary.setdefault(ofr["opportunity_kind"], {})
@@ -2207,11 +2470,13 @@ def build_institutional_intelligence(
             bucket[out_key] = bucket.get(out_key, 0) + 1
 
         for ap in snapshot["appeals"]:
+            if int(ap["user_id"]) not in filtered_student_ids:
+                continue
             if f_job_id is not None and int(ap["job_id"]) != int(f_job_id):
                 continue
             appeals_summary[ap["state"]] = appeals_summary.get(ap["state"], 0) + 1
 
-    # Small-group privacy-preserving subgroup breakdowns (k < 3 suppressed; exact 0 preserved)
+    # Small-group privacy-preserving subgroup breakdowns (primary <3 + complementary secondary suppression)
     branch_groups: dict[str, list[dict[str, Any]]] = {}
     grad_groups: dict[str, list[dict[str, Any]]] = {}
     for st in students_rows:
@@ -2220,29 +2485,43 @@ def build_institutional_intelligence(
         gy = profiles_by_uid.get(int(st["id"]), {}).get("graduation_year")
         grad_groups.setdefault(str(gy) if gy is not None else "Unset", []).append(st)
 
-    def _summarize_group(label: str, members: list[dict[str, Any]]) -> dict[str, Any]:
-        n = len(members)
-        ver_cnt = sum(
-            1 for m in members
-            if any(s["state"] == "verified" for s in skills_by_sid[int(m["id"])])
-        )
-        sup_n = _suppress_count(n)
-        sup_v = _suppress_count(ver_cnt) if not sup_n["suppressed"] else {"count": None, "suppressed": True, "display": f"<{SMALL_GROUP_SUPPRESSION_THRESHOLD} (suppressed)"}
-        return {
-            "group": label,
-            "students": sup_n,
-            "students_with_verified_skill": sup_v,
-        }
+    by_branch_rows, comp_branch = _apply_subgroup_suppression(
+        branch_groups, skills_by_sid, force_all=cohort_suppressed
+    )
+    by_grad_rows, comp_grad = _apply_subgroup_suppression(
+        grad_groups, skills_by_sid, force_all=cohort_suppressed
+    )
+    comp_applied = comp_branch or comp_grad
 
     subgroup_breakdowns = {
         "suppression_threshold": SMALL_GROUP_SUPPRESSION_THRESHOLD,
-        "by_branch": [_summarize_group(k, v) for k, v in sorted(branch_groups.items())],
-        "by_graduation_year": [_summarize_group(k, v) for k, v in sorted(grad_groups.items())],
+        "complementary_suppression_applied": comp_applied,
+        "by_branch": by_branch_rows,
+        "by_graduation_year": by_grad_rows,
         "policy": (
-            f"Non-zero subgroup counts strictly below {SMALL_GROUP_SUPPRESSION_THRESHOLD} are suppressed "
-            "to reduce re-identification risk. Exact zeros are preserved."
+            f"Non-zero subgroup counts strictly below {SMALL_GROUP_SUPPRESSION_THRESHOLD} are suppressed, "
+            "and complementary suppression hides secondary cells when subtraction could reveal a suppressed "
+            "subgroup. Exact zeros are preserved."
         ),
     }
+
+    # Suppress gap matrix student-derived fields when cohort or skill filter is small
+    gap_matrix_out = []
+    for gm in sorted(gap_matrix.values(), key=lambda x: (-int(x["missing"]), x["skill"])):
+        if suppress_skill_section:
+            gap_matrix_out.append({
+                "skill": gm["skill"],
+                "domain": gm["domain"],
+                "drives": gm["drives"],
+                "verified": _suppress_int(int(gm["verified"]), force_suppress=True),
+                "evidence_linked": _suppress_int(int(gm["evidence_linked"]), force_suppress=True),
+                "claimed": _suppress_int(int(gm["claimed"]), force_suppress=True),
+                "expired": _suppress_int(int(gm["expired"]), force_suppress=True),
+                "missing": _suppress_int(int(gm["missing"]), force_suppress=True),
+                "learning_actions": _suppress_int(int(gm["learning_actions"]), force_suppress=True),
+            })
+        else:
+            gap_matrix_out.append(gm)
 
     unset_grad = sum(1 for st in students_rows if profiles_by_uid.get(int(st["id"]), {}).get("graduation_year") is None)
     unver_acad = sum(1 for st in students_rows if not st.get("academic_verified"))
@@ -2260,34 +2539,65 @@ def build_institutional_intelligence(
             "evidence_status": f_ev_status or None,
         },
         "available_filter_options": available_filter_options,
+        "privacy_suppression": {
+            "threshold": SMALL_GROUP_SUPPRESSION_THRESHOLD,
+            "cohort_suppressed": cohort_suppressed,
+            "evidence_filter_suppressed": evidence_filter_suppressed,
+            "skill_filter_suppressed": skill_filter_suppressed,
+            "complementary_suppression_applied": comp_applied,
+            "display_token": f"<{SMALL_GROUP_SUPPRESSION_THRESHOLD} (suppressed)",
+        },
         "student_skill_and_evidence_summary": {
-            "active_students": len(students_rows),
-            "skill_state_counts": skill_state_counts,
-            "domain_counts": domain_counts,
-            "evidence_by_status": ev_by_status,
-            "evidence_by_kind": ev_by_kind,
-            "evidence_by_rubric": ev_by_rubric,
+            "active_students": None if cohort_suppressed else cohort_n,
+            "active_students_display": (
+                f"<{SMALL_GROUP_SUPPRESSION_THRESHOLD} (suppressed)" if cohort_suppressed else str(cohort_n)
+            ),
+            "suppressed": cohort_suppressed,
+            "skill_state_counts": _suppress_nonzero_dict(skill_state_counts, suppress_skill_section),
+            "domain_counts": {
+                dom: _suppress_nonzero_dict(vals, suppress_skill_section)
+                for dom, vals in domain_counts.items()
+            },
+            "evidence_by_status": _suppress_nonzero_dict(ev_by_status, suppress_ev_section),
+            "evidence_by_kind": _suppress_nonzero_dict(ev_by_kind, suppress_ev_section),
+            "evidence_by_rubric": _suppress_nonzero_dict(ev_by_rubric, suppress_ev_section),
         },
         "review_workload": workload,
-        "skill_gap_summary": sorted(gap_matrix.values(), key=lambda x: (-int(x["missing"]), x["skill"])),
+        "skill_gap_summary": gap_matrix_out,
         "role_specific_skill_coverage": role_specific_skill_coverage,
         "drive_participation_and_eligibility": drive_reports,
         "placement_drive_requirement_coverage": drive_requirement_coverage if not is_reviewer else [],
         "student_participation": {
-            "cohort_students": len(students_rows),
-            "unique_active_applicants": len(unique_applicants) if not is_reviewer else None,
+            "cohort_students": None if cohort_suppressed else cohort_n,
+            "unique_active_applicants": (
+                None if is_reviewer else (_suppress_int(len(unique_applicants), force_suppress=True) if cohort_suppressed else len(unique_applicants))
+            ),
             "participation_rate": (
-                round(len(unique_applicants) / len(students_rows), 4)
-                if (not is_reviewer and students_rows)
+                round(len(unique_applicants) / cohort_n, 4)
+                if (not is_reviewer and cohort_n and not cohort_suppressed)
                 else None
             ),
         },
-        "application_progress": app_by_stage if not is_reviewer else None,
-        "interview_progress": interview_by_type if not is_reviewer else None,
+        "application_progress": (
+            None if is_reviewer else _suppress_nonzero_dict(app_by_stage, cohort_suppressed)
+        ),
+        "interview_progress": (
+            None
+            if is_reviewer
+            else {k: _suppress_nonzero_dict(v, cohort_suppressed) for k, v in interview_by_type.items()}
+        ),
         "offer_outcomes_and_placement_activity": {
-            "offers_by_kind": offer_summary if not is_reviewer else None,
-            "appeals": appeals_summary if not is_reviewer else None,
-            "open_escalations": snapshot["open_escalations"],
+            "offers_by_kind": (
+                None
+                if is_reviewer
+                else {k: _suppress_nonzero_dict(v, cohort_suppressed) for k, v in offer_summary.items()}
+            ),
+            "appeals": None if is_reviewer else _suppress_nonzero_dict(appeals_summary, cohort_suppressed),
+            "open_escalations": (
+                _suppress_int(filtered_open_escalations, force_suppress=True)
+                if cohort_suppressed
+                else filtered_open_escalations
+            ),
         },
         "unresolved_requirements_summary": {
             "count": len(unresolved_req_items),
@@ -2297,9 +2607,9 @@ def build_institutional_intelligence(
         },
         "subgroup_breakdowns": subgroup_breakdowns,
         "data_quality_and_missing_indicators": {
-            "active_students": len(students_rows),
-            "unverified_academics_count": unver_acad,
-            "unset_graduation_year_count": unset_grad,
+            "active_students": None if cohort_suppressed else cohort_n,
+            "unverified_academics_count": _suppress_int(unver_acad, force_suppress=True) if cohort_suppressed else unver_acad,
+            "unset_graduation_year_count": _suppress_int(unset_grad, force_suppress=True) if cohort_suppressed else unset_grad,
             "drives_without_windows_count": drives_no_win,
             "missing_vs_zero_policy": (
                 "null denotes unavailable/undefined denominator (e.g. conversion rate with 0 eligible students), "

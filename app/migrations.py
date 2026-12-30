@@ -1630,6 +1630,57 @@ def _migration_012_product_intelligence_layer(c: sqlite3.Connection) -> None:
     )
 
 
+def _migration_013_security_privacy_integrity_remediation(c: sqlite3.Connection) -> None:
+    """Batch 7.1: Cross-tenant/self-feedback trigger on mentor_feedback_by & experience date ordering."""
+    c.executescript(
+        """
+        CREATE TRIGGER IF NOT EXISTS trg_la_mentor_feedback_ins
+        BEFORE INSERT ON learning_actions
+        WHEN NEW.mentor_feedback_by IS NOT NULL AND (
+            NEW.mentor_feedback_by = NEW.user_id
+            OR NOT EXISTS (
+                SELECT 1 FROM users u
+                WHERE u.id = NEW.mentor_feedback_by AND u.tenant_id = NEW.tenant_id
+            )
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'SELF_OR_CROSS_TENANT_MENTOR_FEEDBACK');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_la_mentor_feedback_upd
+        BEFORE UPDATE OF mentor_feedback_by, user_id, tenant_id ON learning_actions
+        WHEN NEW.mentor_feedback_by IS NOT NULL AND (
+            NEW.mentor_feedback_by = NEW.user_id
+            OR NOT EXISTS (
+                SELECT 1 FROM users u
+                WHERE u.id = NEW.mentor_feedback_by AND u.tenant_id = NEW.tenant_id
+            )
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'SELF_OR_CROSS_TENANT_MENTOR_FEEDBACK');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_student_exp_dates_ins
+        BEFORE INSERT ON student_experiences
+        WHEN NEW.start_date IS NOT NULL
+          AND NEW.end_date IS NOT NULL
+          AND NEW.end_date < NEW.start_date
+        BEGIN
+            SELECT RAISE(ABORT, 'INVALID_EXPERIENCE_DATE_RANGE');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_student_exp_dates_upd
+        BEFORE UPDATE OF start_date, end_date ON student_experiences
+        WHEN NEW.start_date IS NOT NULL
+          AND NEW.end_date IS NOT NULL
+          AND NEW.end_date < NEW.start_date
+        BEGIN
+            SELECT RAISE(ABORT, 'INVALID_EXPERIENCE_DATE_RANGE');
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "001_legacy_baseline", _migration_001_legacy_baseline),
     (2, "002_production_hardening_and_triggers", _migration_002_production_hardening),
@@ -1643,6 +1694,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (10, "010_shared_rate_limits_and_storage_meta", _migration_010_shared_rate_limits_and_storage_meta),
     (11, "011_product_completion_and_workflows", _migration_011_product_completion_and_workflows),
     (12, "012_product_intelligence_layer", _migration_012_product_intelligence_layer),
+    (13, "013_security_privacy_integrity_remediation", _migration_013_security_privacy_integrity_remediation),
 ]
 
 

@@ -60,7 +60,12 @@ def test_ci_integrity_dependencies_permissions_pins_and_no_release() -> None:
 def test_release_gate_negative_and_adversarial_controls() -> None:
     ev_path = REPO_ROOT / "docs/FINAL_RELEASE_GATE_MATRIX.json"
     baseline = json.loads(ev_path.read_text(encoding="utf-8"))
-    ref_time = datetime(2026, 12, 27, 20, 52, tzinfo=timezone.utc)
+    ts_values = [
+        datetime.fromisoformat(c["executed_at"].replace("Z", "+00:00"))
+        for c in baseline["checks"]
+        if c.get("status") == "PASS" and c.get("executed_at")
+    ]
+    ref_time = max(ts_values)
     res = evaluate_gate(baseline, reference_time=ref_time)
     assert res["schema_valid"] is True, res["schema_errors"]
     assert res["locks_preserved"] is True

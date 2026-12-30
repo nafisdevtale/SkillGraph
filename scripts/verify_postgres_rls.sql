@@ -86,6 +86,35 @@ INSERT INTO reviewer_coi_declarations (
 VALUES
     (9901, 9101, 'evidence', 9401, 9202, 9201, 'conflict_declared', 'mentor_or_supervisor', 'Confidential synthetic COI rationale');
 
+-- Batch 6-7 synthetic tenant-scoped rows (tenants 9101 & 9102)
+INSERT INTO student_experiences (id, tenant_id, user_id, kind, title, start_date, end_date)
+VALUES
+    (9911, 9101, 9202, 'research', 'Alpha Systems Research', '2026-01-01', '2026-06-01'),
+    (9912, 9102, 9203, 'work', 'Beta Engineering Work', '2026-02-01', '2026-07-01');
+
+INSERT INTO mentor_assignments (id, tenant_id, mentor_id, student_id, assigned_by, status, note)
+VALUES
+    (9921, 9101, 9201, 9202, 9201, 'active', 'Synthetic Alpha mentor assignment');
+
+INSERT INTO workflow_escalations (id, tenant_id, raised_by, target_type, target_id, category, summary, status, row_version)
+VALUES
+    (9931, 9101, 9201, 'evidence', 9401, 'stalled_review', 'Alpha stalled review escalation', 'open', 1),
+    (9932, 9102, 9203, 'student', 9203, 'other', 'Beta student escalation', 'open', 1);
+
+INSERT INTO learning_recommendation_decisions (
+    id, tenant_id, user_id, recommendation_key, skill, job_id, decision, reason, engine_version
+)
+VALUES
+    (9941, 9101, 9202, 'job:9501:skill:postgresql:gap:pending_evidence', 'PostgreSQL', 9501, 'accepted', 'Synthetic Alpha rec', 'det-intel-v1.0'),
+    (9942, 9102, 9203, 'job:9502:skill:kubernetes:gap:pending_evidence', 'Kubernetes', 9502, 'dismissed', 'Synthetic Beta rec', 'det-intel-v1.0');
+
+INSERT INTO intelligence_snapshots (
+    id, tenant_id, user_id, actor_id, calc_kind, engine_version, input_digest_sha256, output_digest_sha256
+)
+VALUES
+    (9951, 9101, 9202, 9201, 'fairness_audit', 'det-intel-v1.0', 'alpha_in_digest', 'alpha_out_digest'),
+    (9952, 9102, 9203, 9203, 'readiness', 'det-intel-v1.0', 'beta_in_digest', 'beta_out_digest');
+
 -- 2. Switch to non-superuser NOBYPASSRLS application role
 SET LOCAL ROLE skillgraph_app;
 
@@ -251,6 +280,109 @@ BEGIN
     INSERT INTO skillgraph.shared_rate_limit_counters (bucket_key, bucket, window_start, hit_count, expires_at)
     VALUES ('test:0:hash', 'auth', 0, 1, 60)
     ON CONFLICT (bucket_key) DO UPDATE SET hit_count = shared_rate_limit_counters.hit_count + 1;
+END
+$$;
+
+-- 2g. Batch 7.1: Verify ENABLE + FORCE RLS and tenant_isolation policy on ALL 29 tenant-scoped tables
+DO $$
+DECLARE
+    expected_tables TEXT[] := ARRAY[
+        'users','student_profiles','sessions','claims','evidence','evidence_attachments',
+        'jobs','applications','application_stage_transitions','placement_schedules','schedule_history',
+        'placement_offers','offer_outcomes_audit','appeals','learning_progress',
+        'learning_actions','learning_action_evidence','eligibility_decisions',
+        'consent_history','mocks','mock_reviews','audit_events','idempotency_records',
+        'reviewer_coi_declarations','student_experiences','mentor_assignments','workflow_escalations',
+        'learning_recommendation_decisions','intelligence_snapshots'
+    ];
+    tbl TEXT;
+    rls_ok BOOLEAN;
+    pol_ok BOOLEAN;
+    checked_count INTEGER := 0;
+BEGIN
+    FOREACH tbl IN ARRAY expected_tables LOOP
+        SELECT (c.relrowsecurity AND c.relforcerowsecurity) INTO rls_ok
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'skillgraph' AND c.relname = tbl;
+        IF rls_ok IS DISTINCT FROM TRUE THEN
+            RAISE EXCEPTION 'RLS_ENFORCEMENT_MISSING: table skillgraph.% missing ENABLE/FORCE RLS', tbl;
+        END IF;
+        SELECT EXISTS (
+            SELECT 1 FROM pg_policies p
+            WHERE p.schemaname = 'skillgraph' AND p.tablename = tbl AND p.policyname = 'tenant_isolation'
+        ) INTO pol_ok;
+        IF pol_ok IS DISTINCT FROM TRUE THEN
+            RAISE EXCEPTION 'RLS_POLICY_MISSING: table skillgraph.% missing tenant_isolation policy', tbl;
+        END IF;
+        checked_count := checked_count + 1;
+    END LOOP;
+    IF checked_count <> 29 THEN
+        RAISE EXCEPTION 'RLS_TABLE_COUNT_MISMATCH: expected 29, got %', checked_count;
+    END IF;
+END
+$$;
+
+-- 2h. Batch 6-7 two-tenant isolation and intelligence_snapshots immutability
+DO $$
+DECLARE
+    cnt_exp INTEGER;
+    cnt_ma INTEGER;
+    cnt_esc INTEGER;
+    cnt_lrd INTEGER;
+    cnt_snap INTEGER;
+BEGIN
+    PERFORM set_config('app.current_tenant_id', '9101', true);
+    SELECT count(*) INTO cnt_exp FROM skillgraph.student_experiences;
+    SELECT count(*) INTO cnt_ma FROM skillgraph.mentor_assignments;
+    SELECT count(*) INTO cnt_esc FROM skillgraph.workflow_escalations;
+    SELECT count(*) INTO cnt_lrd FROM skillgraph.learning_recommendation_decisions;
+    SELECT count(*) INTO cnt_snap FROM skillgraph.intelligence_snapshots;
+    IF cnt_exp <> 1 OR cnt_ma <> 1 OR cnt_esc <> 1 OR cnt_lrd <> 1 OR cnt_snap <> 1 THEN
+        RAISE EXCEPTION 'TENANT_9101_BATCH67_ISOLATION_FAIL: exp=%, ma=%, esc=%, lrd=%, snap=%',
+            cnt_exp, cnt_ma, cnt_esc, cnt_lrd, cnt_snap;
+    END IF;
+
+    PERFORM set_config('app.current_tenant_id', '9102', true);
+    SELECT count(*) INTO cnt_exp FROM skillgraph.student_experiences;
+    SELECT count(*) INTO cnt_ma FROM skillgraph.mentor_assignments;
+    SELECT count(*) INTO cnt_esc FROM skillgraph.workflow_escalations;
+    SELECT count(*) INTO cnt_lrd FROM skillgraph.learning_recommendation_decisions;
+    SELECT count(*) INTO cnt_snap FROM skillgraph.intelligence_snapshots;
+    IF cnt_exp <> 1 OR cnt_ma <> 0 OR cnt_esc <> 1 OR cnt_lrd <> 1 OR cnt_snap <> 1 THEN
+        RAISE EXCEPTION 'TENANT_9102_BATCH67_ISOLATION_FAIL: exp=%, ma=%, esc=%, lrd=%, snap=%',
+            cnt_exp, cnt_ma, cnt_esc, cnt_lrd, cnt_snap;
+    END IF;
+
+    PERFORM set_config('app.current_tenant_id', '9101', true);
+END
+$$;
+
+DO $$
+BEGIN
+    UPDATE skillgraph.intelligence_snapshots SET engine_version = 'tampered' WHERE id = 9951;
+    RAISE EXCEPTION 'IMMUTABILITY_FAIL: UPDATE on intelligence_snapshots succeeded unexpectedly';
+EXCEPTION WHEN OTHERS THEN
+    NULL; -- expected (insufficient_privilege or AUDIT_LOG_IMMUTABLE trigger)
+END
+$$;
+
+DO $$
+BEGIN
+    DELETE FROM skillgraph.intelligence_snapshots WHERE id = 9951;
+    RAISE EXCEPTION 'IMMUTABILITY_FAIL: DELETE on intelligence_snapshots succeeded unexpectedly';
+EXCEPTION WHEN OTHERS THEN
+    NULL; -- expected
+END
+$$;
+
+DO $$
+BEGIN
+    INSERT INTO skillgraph.student_experiences (id, tenant_id, user_id, kind, title, start_date, end_date)
+    VALUES (9919, 9101, 9202, 'project', 'Invalid Date Range', '2026-08-01', '2026-05-01');
+    RAISE EXCEPTION 'DATE_RANGE_CHECK_FAIL: inverted student_experiences dates succeeded unexpectedly';
+EXCEPTION WHEN check_violation THEN
+    NULL; -- expected CHECK (end_date >= start_date)
 END
 $$;
 

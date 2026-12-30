@@ -2665,6 +2665,19 @@ def review_evidence(
             )
             if r["status"] != "submitted":
                 raise HTTPException(409, "Evidence has already been reviewed")
+            if r["assigned_reviewer_id"] is not None and int(r["assigned_reviewer_id"]) != int(u["id"]):
+                log_security_failure(
+                    tenant_id=u["tenant_id"],
+                    actor_id=u["id"],
+                    operation=op,
+                    failure_code="REVIEW_ASSIGNED_TO_OTHER_REVIEWER",
+                    http_status=403,
+                    detail=f"evidence#{evidence_id} assigned to reviewer#{r['assigned_reviewer_id']}",
+                )
+                raise HTTPException(
+                    403,
+                    "Evidence is assigned to a different reviewer; officer reassignment is required",
+                )
             if body.decision == "verified" and min(
                 body.technical_understanding, body.independent_execution, body.validation
             ) < 3:
@@ -2885,7 +2898,7 @@ def data_export(u=Depends(principal)):
         action_rows = [
             {**as_dict(r), "reference_resources": json.loads(r["reference_resources"] or "[]")}
             for r in c.execute(
-                "SELECT id, job_id, skill, objective, description, suggested_activity, reference_resources, target_date, status, completion_notes, created_at, updated_at "
+                "SELECT id, job_id, skill, objective, description, suggested_activity, reference_resources, target_date, status, completion_notes, mentor_feedback, mentor_feedback_at, created_at, updated_at "
                 "FROM learning_actions WHERE user_id=? AND tenant_id=? ORDER BY id ASC",
                 (u["id"], u["tenant_id"]),
             )
@@ -2912,7 +2925,7 @@ def data_export(u=Depends(principal)):
         schedule_rows = [
             as_dict(r)
             for r in c.execute(
-                "SELECT id, application_id, job_id, stage_type, scheduled_at, location_or_link, notification_status, completion_status, cancellation_reason, reschedule_count, notes, created_at, updated_at "
+                "SELECT id, application_id, job_id, stage_type, scheduled_at, location_or_link, notification_status, completion_status, interview_outcome, outcome_note, cancellation_reason, reschedule_count, notes, created_at, updated_at "
                 "FROM placement_schedules WHERE tenant_id=? AND user_id=? ORDER BY scheduled_at ASC",
                 (u["tenant_id"], u["id"]),
             )
@@ -2939,6 +2952,22 @@ def data_export(u=Depends(principal)):
                 (u["id"], u["tenant_id"]),
             )
         ]
+        experience_rows = [
+            _format_experience(r)
+            for r in c.execute(
+                "SELECT id, kind, title, organization, role_title, start_date, end_date, summary, skills_used_json, project_url, created_at, updated_at "
+                "FROM student_experiences WHERE tenant_id=? AND user_id=? ORDER BY id ASC",
+                (u["tenant_id"], u["id"]),
+            )
+        ]
+        recommendation_decision_rows = [
+            as_dict(r)
+            for r in c.execute(
+                "SELECT id, recommendation_key, skill, job_id, decision, learning_action_id, reason, engine_version, decided_at, updated_at "
+                "FROM learning_recommendation_decisions WHERE tenant_id=? AND user_id=? ORDER BY id ASC",
+                (u["tenant_id"], u["id"]),
+            )
+        ]
         details = _get_student_profile_details(c, u["id"], u["tenant_id"])
         log_event(c, u["tenant_id"], u["id"], "privacy.data_export", {})
     return {
@@ -2947,6 +2976,7 @@ def data_export(u=Depends(principal)):
         "profile_details": details,
         "skills": skills,
         "evidence": evidences,
+        "experiences": experience_rows,
         "applications": apps,
         "stage_transitions": stage_transition_rows,
         "schedules": schedule_rows,
@@ -2954,6 +2984,7 @@ def data_export(u=Depends(principal)):
         "appeals": appeals_rows,
         "learning_progress": progress_rows,
         "learning_actions": action_rows,
+        "recommendation_decisions": recommendation_decision_rows,
         "eligibility_decisions": decision_rows,
         "mocks": mocks_rows,
         "consent_history": consent_rows,
@@ -3044,8 +3075,14 @@ def erase_my_account(body: ErasureInput, response: Response, u=Depends(principal
             (u["id"], u["tenant_id"]),
         )
         c.execute(
-            "UPDATE placement_schedules SET notes='[erased per user request]', location_or_link='[erased]' WHERE user_id=? AND tenant_id=?",
+            "UPDATE placement_schedules SET notes='[erased per user request]', location_or_link='[erased]', outcome_note='[erased per user request]' WHERE user_id=? AND tenant_id=?",
             (u["id"], u["tenant_id"]),
+        )
+        c.execute(
+            "UPDATE workflow_escalations SET summary='[erased per user request]', "
+            "resolution_note=CASE WHEN resolution_note='' THEN '' ELSE '[erased per user request]' END, "
+            "updated_at=? WHERE tenant_id=? AND target_type='student' AND target_id=?",
+            (now, u["tenant_id"], u["id"]),
         )
         c.execute(
             "UPDATE placement_offers SET student_response_note='[erased per user request]', compensation_summary='[erased]' WHERE user_id=? AND tenant_id=?",
@@ -7310,6 +7347,11 @@ def reassign_coi_declaration(
                 resource_type="coi_declaration",
                 resource_id=decl_id,
             )
+            if new_status == "reassigned" and decl["target_type"] == "evidence" and assignee_id is not None:
+                c.execute(
+                    "UPDATE evidence SET assigned_reviewer_id=? WHERE id=? AND tenant_id=? AND status='submitted'",
+                    (assignee_id, decl["target_id"], u["tenant_id"]),
+                )
             new_ver = current_ver + 1
             log_event(
                 c,
@@ -7387,6 +7429,7 @@ class MentorAssignmentInput(BaseModel):
 
 class MentorFeedbackInput(BaseModel):
     feedback: str = Field(min_length=6, max_length=1000)
+    override_reason: str = Field(default="", max_length=400)
 
 
 class EscalationCreateInput(BaseModel):
@@ -7426,7 +7469,11 @@ def list_my_experiences(u=Depends(principal)):
 
 
 @app.post("/api/me/experiences", status_code=201)
-def create_my_experience(body: StudentExperienceInput, u=Depends(principal)):
+def create_my_experience(
+    body: StudentExperienceInput,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    u=Depends(principal),
+):
     role_check(u, "student")
     if body.start_date and body.end_date and body.end_date < body.start_date:
         raise HTTPException(422, "end_date must be on or after start_date")
@@ -7436,7 +7483,13 @@ def create_my_experience(body: StudentExperienceInput, u=Depends(principal)):
         raise HTTPException(400, str(exc))
     skills_clean = list(dict.fromkeys(_normalize_skill(s) for s in body.skills_used if s and s.strip()))[:12]
     now = utc_now()
-    with connection() as c:
+    op = "POST:/api/me/experiences"
+    with connection(immediate=True) as c:
+        idem_clean, idem_hash, cached = _check_idempotency(
+            c, u["tenant_id"], u["id"], op, idempotency_key, body.model_dump()
+        )
+        if cached is not None:
+            return cached
         cur = c.execute(
             """
             INSERT INTO student_experiences(
@@ -7456,7 +7509,9 @@ def create_my_experience(body: StudentExperienceInput, u=Depends(principal)):
             (cur.lastrowid, u["tenant_id"]),
         ).fetchone()
         log_event(c, u["tenant_id"], u["id"], "profile.experience_added", {"experience_id": cur.lastrowid, "kind": body.kind})
-    return _format_experience(row)
+        result = _format_experience(row)
+        _save_idempotency(c, u["tenant_id"], u["id"], op, idem_clean, idem_hash, 201, result)
+    return result
 
 
 @app.delete("/api/me/experiences/{exp_id}")
@@ -7482,7 +7537,7 @@ def assign_evidence_reviewer(evidence_id: int, body: AssignReviewerInput, u=Depe
     role_check(u, "officer", "college_admin")
     with connection(immediate=True) as c:
         ev = c.execute(
-            "SELECT id, user_id, status FROM evidence WHERE id=? AND tenant_id=?",
+            "SELECT id, user_id, status, assigned_reviewer_id FROM evidence WHERE id=? AND tenant_id=?",
             (evidence_id, u["tenant_id"]),
         ).fetchone()
         if not ev:
@@ -7497,14 +7552,26 @@ def assign_evidence_reviewer(evidence_id: int, body: AssignReviewerInput, u=Depe
         ).fetchone()
         if not rev or not rev["is_active"] or rev["erased_at"] is not None or rev["role"] not in ("reviewer", "officer", "college_admin"):
             raise HTTPException(404, "Eligible reviewer not found in this college workspace")
-        conflict = c.execute(
+        unresolved_coi = c.execute(
+            "SELECT id FROM reviewer_coi_declarations "
+            "WHERE tenant_id=? AND target_type='evidence' AND target_id=? "
+            "AND declaration_status IN ('conflict_declared','review_declined','reassigned_pending') LIMIT 1",
+            (u["tenant_id"], evidence_id),
+        ).fetchone()
+        if unresolved_coi:
+            raise HTTPException(
+                409,
+                "Active unresolved COI declaration exists on this evidence; use the COI reassignment workflow",
+            )
+        prior_conflict = c.execute(
             "SELECT declaration_status FROM reviewer_coi_declarations "
             "WHERE tenant_id=? AND target_type='evidence' AND target_id=? AND reviewer_id=? "
-            "AND declaration_status IN ('conflict_declared','review_declined','reassigned_pending')",
+            "AND declaration_status <> 'no_known_conflict' LIMIT 1",
             (u["tenant_id"], evidence_id, body.reviewer_id),
         ).fetchone()
-        if conflict:
-            raise HTTPException(409, "Cannot assign a reviewer with an active COI conflict on this evidence")
+        if prior_conflict:
+            raise HTTPException(409, "Cannot assign a reviewer with a COI conflict record on this evidence")
+        prev_assigned = ev["assigned_reviewer_id"]
         c.execute(
             "UPDATE evidence SET assigned_reviewer_id=? WHERE id=? AND tenant_id=?",
             (body.reviewer_id, evidence_id, u["tenant_id"]),
@@ -7514,7 +7581,11 @@ def assign_evidence_reviewer(evidence_id: int, body: AssignReviewerInput, u=Depe
             u["tenant_id"],
             u["id"],
             "evidence.reviewer_assigned",
-            {"evidence_id": evidence_id, "assigned_reviewer_id": body.reviewer_id},
+            {
+                "evidence_id": evidence_id,
+                "previous_assigned_reviewer_id": prev_assigned,
+                "assigned_reviewer_id": body.reviewer_id,
+            },
         )
     return {
         "evidence_id": evidence_id,
@@ -7748,32 +7819,108 @@ def list_student_learning_actions(student_id: int, u=Depends(principal)):
 @app.post("/api/learning/actions/{action_id}/feedback")
 def add_learning_action_mentor_feedback(action_id: int, body: MentorFeedbackInput, u=Depends(principal)):
     role_check(u, "reviewer", "officer", "college_admin")
+    op = f"POST:/api/learning/actions/{action_id}/feedback"
     now = utc_now()
-    with connection() as c:
+    override_reason = body.override_reason.strip()
+    with connection(immediate=True) as c:
         row = c.execute(
-            "SELECT id, user_id, skill FROM learning_actions WHERE id=? AND tenant_id=?",
+            "SELECT id, user_id, skill, mentor_feedback_by FROM learning_actions WHERE id=? AND tenant_id=?",
             (action_id, u["tenant_id"]),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Learning action not found")
-        if int(row["user_id"]) == u["id"]:
+        student_id = int(row["user_id"])
+        if student_id == int(u["id"]):
             raise HTTPException(403, "Self-feedback is prohibited")
+
+        # Block unresolved COI conflicts and non-mentor conflict declarations (never leak rationale)
+        coi_conflict = c.execute(
+            "SELECT declaration_status, conflict_reason_code FROM reviewer_coi_declarations "
+            "WHERE tenant_id=? AND reviewer_id=? AND student_id=? AND ("
+            "  declaration_status IN ('conflict_declared','review_declined','reassigned_pending') "
+            "  OR (declaration_status <> 'no_known_conflict' AND conflict_reason_code <> 'mentor_or_supervisor')"
+            ") LIMIT 1",
+            (u["tenant_id"], u["id"], student_id),
+        ).fetchone()
+        if coi_conflict:
+            log_security_failure(
+                tenant_id=u["tenant_id"],
+                actor_id=u["id"],
+                operation=op,
+                failure_code="MENTOR_FEEDBACK_COI_CONFLICT",
+                http_status=403,
+                detail=f"action#{action_id} student#{student_id} blocked by COI ({coi_conflict['conflict_reason_code']})",
+            )
+            raise HTTPException(403, "Feedback blocked by active reviewer conflict-of-interest record")
+
+        assignment = c.execute(
+            "SELECT id FROM mentor_assignments "
+            "WHERE tenant_id=? AND mentor_id=? AND student_id=? AND status='active'",
+            (u["tenant_id"], u["id"], student_id),
+        ).fetchone()
+        has_active_assignment = assignment is not None
+        prev_by = row["mentor_feedback_by"]
+        is_overwrite_other = prev_by is not None and int(prev_by) != int(u["id"])
+
+        needs_override = (not has_active_assignment) or is_overwrite_other
+        if u["role"] == "reviewer":
+            if not has_active_assignment:
+                log_security_failure(
+                    tenant_id=u["tenant_id"],
+                    actor_id=u["id"],
+                    operation=op,
+                    failure_code="MENTOR_ASSIGNMENT_REQUIRED",
+                    http_status=403,
+                    detail=f"reviewer#{u['id']} has no active assignment for student#{student_id}",
+                )
+                raise HTTPException(
+                    403,
+                    "Active mentor assignment is required to provide feedback for this student",
+                )
+            if is_overwrite_other:
+                log_security_failure(
+                    tenant_id=u["tenant_id"],
+                    actor_id=u["id"],
+                    operation=op,
+                    failure_code="MENTOR_FEEDBACK_OVERWRITE_DENIED",
+                    http_status=403,
+                    detail=f"reviewer#{u['id']} denied overwrite of feedback authored by user#{prev_by}",
+                )
+                raise HTTPException(
+                    403,
+                    "Cannot overwrite another reviewer's mentor feedback without officer override",
+                )
+        elif needs_override and len(override_reason) < 6:
+            raise HTTPException(
+                422,
+                "Officer/admin override requires override_reason of at least 6 characters",
+            )
+
         fb = body.feedback.strip()
         c.execute(
             "UPDATE learning_actions SET mentor_feedback=?, mentor_feedback_by=?, mentor_feedback_at=?, updated_at=? "
             "WHERE id=? AND tenant_id=?",
             (fb, u["id"], now, now, action_id, u["tenant_id"]),
         )
-        log_event(
-            c, u["tenant_id"], u["id"], "mentor.learning_feedback",
-            {"action_id": action_id, "student_id": row["user_id"], "skill": row["skill"]},
-        )
+        audit_action = "mentor.learning_feedback_override" if needs_override else "mentor.learning_feedback"
+        audit_payload = {
+            "action_id": action_id,
+            "student_id": student_id,
+            "skill": row["skill"],
+            "previous_feedback_by": prev_by,
+            "override": needs_override,
+        }
+        if needs_override:
+            audit_payload["override_reason_sha256"] = hashlib.sha256(override_reason.encode("utf-8")).hexdigest()
+            audit_payload["override_reason_len"] = len(override_reason)
+        log_event(c, u["tenant_id"], u["id"], audit_action, audit_payload)
     return {
         "action_id": action_id,
         "mentor_feedback": fb,
         "mentor_feedback_by": u["id"],
         "mentor_feedback_by_name": u["name"],
         "mentor_feedback_at": now,
+        "override": needs_override,
         "advisory_only": True,
     }
 
@@ -7932,6 +8079,37 @@ def get_institutional_report(
         return _compute_institutional_report(c, u, filters=filters)
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _sanitize_csv_cell(val) -> object:
+    """Neutralize spreadsheet formula injection while preserving numeric values and DB integrity."""
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, (int, float)):
+        return val
+    if val is None:
+        return ""
+    s = str(val)
+    if not s:
+        return s
+    stripped = s.lstrip(" \t\r\n\x0b\x0c")
+    dangerous = (
+        s.startswith(_CSV_FORMULA_PREFIXES)
+        or (bool(stripped) and stripped[0] in ("=", "+", "-", "@"))
+        or bool(re.search(r"[\r\n][ \t]*[=+\-@]", s))
+    )
+    if dangerous:
+        return "'" + s
+    return s
+
+
+def _csv_metric(val, *, suppressed_token: str = "<3 (suppressed)", is_ratio: bool = False):
+    if val is None:
+        return "" if is_ratio else suppressed_token
+    return val
+
+
 @app.get("/api/reports/institutional/export")
 def export_institutional_report(
     format: Literal["json", "csv"] = "json",
@@ -7959,38 +8137,62 @@ def export_institutional_report(
     if format == "csv":
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["section", "name", "metric", "value"])
+
+        def _row(section, name, metric, value):
+            w.writerow([
+                _sanitize_csv_cell(section),
+                _sanitize_csv_cell(name),
+                _sanitize_csv_cell(metric),
+                _sanitize_csv_cell(value),
+            ])
+
+        _row("section", "name", "metric", "value")
+        ps = rep.get("privacy_suppression") or {}
+        sup_tok = ps.get("display_token") or "<3 (suppressed)"
+        _row("privacy_suppression", "cohort", "suppressed", ps.get("cohort_suppressed", False))
+        _row("privacy_suppression", "complementary", "applied", ps.get("complementary_suppression_applied", False))
         ev = rep["student_skill_and_evidence_summary"]
+        _row("summary", "students", "active_students", _csv_metric(ev["active_students"], suppressed_token=sup_tok))
         for k, v in ev["skill_state_counts"].items():
-            w.writerow(["skill_state", k, "count", v])
+            _row("skill_state", k, "count", _csv_metric(v, suppressed_token=sup_tok))
         for k, v in ev["evidence_by_status"].items():
-            w.writerow(["evidence_status", k, "count", v])
+            _row("evidence_status", k, "count", _csv_metric(v, suppressed_token=sup_tok))
         for row in rep["review_workload"]:
-            w.writerow(["review_workload", row["reviewer_name"], "verified_count", row["verified_count"]])
-            w.writerow(["review_workload", row["reviewer_name"], "rejected_count", row["rejected_count"]])
-            w.writerow(["review_workload", row["reviewer_name"], "assigned_pending", row["assigned_pending"]])
-            w.writerow(["review_workload", row["reviewer_name"], "coi_declarations_count", row["coi_declarations_count"]])
+            _row("review_workload", row["reviewer_name"], "verified_count", _csv_metric(row["verified_count"], suppressed_token=sup_tok))
+            _row("review_workload", row["reviewer_name"], "rejected_count", _csv_metric(row["rejected_count"], suppressed_token=sup_tok))
+            _row("review_workload", row["reviewer_name"], "assigned_pending", _csv_metric(row["assigned_pending"], suppressed_token=sup_tok))
+            _row("review_workload", row["reviewer_name"], "coi_declarations_count", _csv_metric(row["coi_declarations_count"], suppressed_token=sup_tok))
         for g in rep["skill_gap_summary"]:
-            w.writerow(["skill_gap", g["skill"], "missing", g["missing"]])
-            w.writerow(["skill_gap", g["skill"], "verified", g["verified"]])
-            w.writerow(["skill_gap", g["skill"], "evidence_linked", g["evidence_linked"]])
+            _row("skill_gap", g["skill"], "missing", _csv_metric(g["missing"], suppressed_token=sup_tok))
+            _row("skill_gap", g["skill"], "verified", _csv_metric(g["verified"], suppressed_token=sup_tok))
+            _row("skill_gap", g["skill"], "evidence_linked", _csv_metric(g["evidence_linked"], suppressed_token=sup_tok))
         for dr in rep["drive_participation_and_eligibility"]:
             lbl = f"{dr['company']} - {dr['title']}"
-            w.writerow(["drive_eligibility", lbl, "eligible", dr["eligible_count"]])
-            w.writerow(["drive_eligibility", lbl, "ineligible", dr["ineligible_count"]])
-            w.writerow(["drive_eligibility", lbl, "unknown_pending_verification", dr["unknown_pending_verification_count"]])
-            w.writerow(["drive_eligibility", lbl, "applications", dr["applications_count"]])
-            w.writerow(["drive_eligibility", lbl, "conversion_rate", "" if dr["application_conversion_rate"] is None else dr["application_conversion_rate"]])
+            _row("drive_eligibility", lbl, "eligible", _csv_metric(dr["eligible_count"], suppressed_token=sup_tok))
+            _row("drive_eligibility", lbl, "ineligible", _csv_metric(dr["ineligible_count"], suppressed_token=sup_tok))
+            _row("drive_eligibility", lbl, "unknown_pending_verification", _csv_metric(dr["unknown_pending_verification_count"], suppressed_token=sup_tok))
+            _row("drive_eligibility", lbl, "applications", _csv_metric(dr["applications_count"], suppressed_token=sup_tok))
+            _row("drive_eligibility", lbl, "conversion_rate", _csv_metric(dr["application_conversion_rate"], is_ratio=True))
+        for st_k, st_v in (rep.get("interview_progress") or {}).items():
+            for mk, mv in st_v.items():
+                _row("interview_progress", st_k, mk, _csv_metric(mv, suppressed_token=sup_tok))
+        oa = rep.get("offer_outcomes_and_placement_activity") or {}
+        for ok_k, ok_v in (oa.get("offers_by_kind") or {}).items():
+            for mk, mv in ok_v.items():
+                _row("offers", ok_k, mk, _csv_metric(mv, suppressed_token=sup_tok))
+        for ap_k, ap_v in (oa.get("appeals") or {}).items():
+            _row("appeals", ap_k, "count", _csv_metric(ap_v, suppressed_token=sup_tok))
+        _row("escalations", "open", "count", _csv_metric(oa.get("open_escalations"), suppressed_token=sup_tok))
         for bg in rep["subgroup_breakdowns"]["by_branch"]:
-            w.writerow(["subgroup_branch", bg["group"], "students", bg["students"]["display"]])
-            w.writerow(["subgroup_branch", bg["group"], "students_with_verified_skill", bg["students_with_verified_skill"]["display"]])
+            _row("subgroup_branch", bg["group"], "students", bg["students"]["display"])
+            _row("subgroup_branch", bg["group"], "students_with_verified_skill", bg["students_with_verified_skill"]["display"])
         for yg in rep["subgroup_breakdowns"]["by_graduation_year"]:
-            w.writerow(["subgroup_grad_year", yg["group"], "students", yg["students"]["display"]])
+            _row("subgroup_grad_year", yg["group"], "students", yg["students"]["display"])
         dq = rep["data_quality_and_missing_indicators"]
-        w.writerow(["data_quality", "students", "unverified_academics_count", dq["unverified_academics_count"]])
-        w.writerow(["data_quality", "students", "unset_graduation_year_count", dq["unset_graduation_year_count"]])
-        w.writerow(["meta", "engine", "version", rep["engine_version"]])
-        w.writerow(["meta", "output_digest_sha256", "digest", rep["output_digest_sha256"]])
+        _row("data_quality", "students", "unverified_academics_count", _csv_metric(dq["unverified_academics_count"], suppressed_token=sup_tok))
+        _row("data_quality", "students", "unset_graduation_year_count", _csv_metric(dq["unset_graduation_year_count"], suppressed_token=sup_tok))
+        _row("meta", "engine", "version", rep["engine_version"])
+        _row("meta", "output_digest_sha256", "digest", rep["output_digest_sha256"])
         return Response(
             content=buf.getvalue(),
             media_type="text/csv; charset=utf-8",
@@ -8067,6 +8269,27 @@ def decide_my_recommendation(body: RecommendationDecisionInput, u=Depends(princi
     with connection(immediate=True) as c:
         if body.job_id is not None:
             get_job(c, u, body.job_id)
+        bundle = intel.load_student_bundle(c, u["tenant_id"], u["id"], now)
+        if not bundle:
+            raise HTTPException(404, "Student not found")
+        jobs = intel.load_jobs_for_tenant(c, u["tenant_id"], job_id=body.job_id)
+        valid_recs = intel.build_learning_recommendations(
+            bundle, jobs, _skill_domain, _local_resources_for_skill, include_dismissed=True
+        )["recommendations"]
+        matched_rec = next(
+            (
+                r for r in valid_recs
+                if r["recommendation_key"] == rec_key
+                and str(r["skill"]).strip().casefold() == skill_norm.strip().casefold()
+                and r["target_job_id"] == body.job_id
+            ),
+            None,
+        )
+        if matched_rec is None:
+            raise HTTPException(
+                422,
+                "recommendation_key does not match an active deterministic recommendation for the authenticated student",
+            )
         existing = c.execute(
             "SELECT id, learning_action_id FROM learning_recommendation_decisions "
             "WHERE tenant_id=? AND user_id=? AND recommendation_key=?",
@@ -8213,13 +8436,13 @@ def get_job_placement_matches(job_id: int, u=Depends(principal)):
                 "profile": snap["profiles_by_uid"].get(sid) or {},
                 "claims": snap["claims_by_uid"].get(sid, []),
                 "evidences": snap["evidences_by_uid"].get(sid, []),
-                "experiences": [],
+                "experiences": snap["experiences_by_uid"].get(sid, []),
                 "learning_actions": [a for a in snap["learning_actions"] if int(a["user_id"]) == sid],
                 "recommendation_decisions": [],
                 "applications": [a for a in snap["applications"] if int(a["user_id"]) == sid],
-                "schedules": [],
-                "offers": [],
-                "appeals": [],
+                "schedules": [sc for sc in snap["schedules"] if int(sc["user_id"]) == sid],
+                "offers": [o for o in snap["offers"] if int(o["user_id"]) == sid],
+                "appeals": [ap for ap in snap["appeals"] if int(ap["user_id"]) == sid],
                 "now_iso": snap["now_iso"],
             }
             m = intel.evaluate_placement_match(bundle, job, _skill_domain, _local_resources_for_skill)
@@ -8318,6 +8541,18 @@ def record_fairness_audit_snapshot(u=Depends(principal)):
     return {**audit_res, "snapshot_id": snap_id}
 
 
+VALID_INTELLIGENCE_CALC_KINDS = frozenset({
+    "skill_graph",
+    "skill_profile",
+    "skill_gap",
+    "placement_match",
+    "readiness",
+    "institutional_report",
+    "fairness_audit",
+    "recommendation_decision",
+})
+
+
 @app.get("/api/intelligence/snapshots")
 def list_intelligence_snapshots(
     calc_kind: str = "",
@@ -8329,6 +8564,11 @@ def list_intelligence_snapshots(
     where = ["s.tenant_id=?"]
     params: list = [u["tenant_id"]]
     if calc_kind:
+        if calc_kind not in VALID_INTELLIGENCE_CALC_KINDS:
+            raise HTTPException(
+                422,
+                f"Invalid calc_kind '{calc_kind}'; allowed: {', '.join(sorted(VALID_INTELLIGENCE_CALC_KINDS))}",
+            )
         where.append("s.calc_kind=?")
         params.append(calc_kind)
     params.append(clamped)

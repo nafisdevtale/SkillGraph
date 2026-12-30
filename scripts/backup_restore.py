@@ -290,19 +290,42 @@ def cmd_pg_restore_verify(backup_path: Path, target_dsn: str) -> int:
                     )
         conn.commit()
 
+    from app.store import _TENANT_SCOPED_PG_TABLES
+
     restored_counts: dict[str, int] = {}
-    rls_tables_ok = True
+    missing_rls_tables: list[str] = []
+    missing_policy_tables: list[str] = []
+    rls_tables_verified = 0
     with psycopg.connect(target_dsn, connect_timeout=5) as conn:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL search_path TO skillgraph, public")
             for tbl in snap.get("table_counts", {}):
                 restored_counts[tbl] = int(cur.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
-            rls_row = cur.execute(
-                "SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname='skillgraph' AND c.relname='users' AND c.relrowsecurity AND c.relforcerowsecurity"
-            ).fetchone()
-            rls_tables_ok = bool(rls_row and int(rls_row[0]) == 1)
+            rls_rows = cur.execute(
+                "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity "
+                "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname='skillgraph' AND c.relname = ANY(%s)",
+                (list(_TENANT_SCOPED_PG_TABLES),),
+            ).fetchall()
+            rls_map = {str(r[0]): (bool(r[1]), bool(r[2])) for r in rls_rows}
+            pol_rows = cur.execute(
+                "SELECT tablename FROM pg_policies "
+                "WHERE schemaname='skillgraph' AND policyname='tenant_isolation' AND tablename = ANY(%s)",
+                (list(_TENANT_SCOPED_PG_TABLES),),
+            ).fetchall()
+            pol_set = {str(r[0]) for r in pol_rows}
+            for tbl in _TENANT_SCOPED_PG_TABLES:
+                flags = rls_map.get(tbl)
+                if not flags or not (flags[0] and flags[1]):
+                    missing_rls_tables.append(tbl)
+                    continue
+                if tbl not in pol_set:
+                    missing_policy_tables.append(tbl)
+                    continue
+                rls_tables_verified += 1
 
+    rls_tables_expected = len(_TENANT_SCOPED_PG_TABLES)
+    rls_tables_ok = (rls_tables_verified == rls_tables_expected) and not missing_rls_tables and not missing_policy_tables
     ok = restored_counts == snap.get("table_counts", {}) and rls_tables_ok
     out = {
         "restored": ok,
@@ -310,6 +333,10 @@ def cmd_pg_restore_verify(backup_path: Path, target_dsn: str) -> int:
         "expected_counts": snap.get("table_counts", {}),
         "restored_counts": restored_counts,
         "rls_enforced": rls_tables_ok,
+        "rls_tables_verified": rls_tables_verified,
+        "rls_tables_expected": rls_tables_expected,
+        "missing_rls_tables": missing_rls_tables,
+        "missing_policy_tables": missing_policy_tables,
         "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
     }
     print(json.dumps(out, indent=2))
