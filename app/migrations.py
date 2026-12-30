@@ -1382,6 +1382,254 @@ def _migration_010_shared_rate_limits_and_storage_meta(c: sqlite3.Connection) ->
     )
 
 
+def _migration_011_product_completion_and_workflows(c: sqlite3.Connection) -> None:
+    """Batch 6: Student experiences, mentor assignments, reviewer assignment, interview outcomes, and escalations."""
+    sp_cols = _table_columns(c, "student_profiles")
+    if "degree_programme" not in sp_cols:
+        c.execute("ALTER TABLE student_profiles ADD COLUMN degree_programme TEXT NOT NULL DEFAULT ''")
+    if "current_semester" not in sp_cols:
+        c.execute(
+            "ALTER TABLE student_profiles ADD COLUMN current_semester INTEGER "
+            "CHECK (current_semester IS NULL OR current_semester BETWEEN 1 AND 12)"
+        )
+
+    ev_cols = _table_columns(c, "evidence")
+    if "assigned_reviewer_id" not in ev_cols:
+        c.execute("ALTER TABLE evidence ADD COLUMN assigned_reviewer_id INTEGER REFERENCES users(id)")
+
+    la_cols = _table_columns(c, "learning_actions")
+    if "mentor_feedback" not in la_cols:
+        c.execute("ALTER TABLE learning_actions ADD COLUMN mentor_feedback TEXT NOT NULL DEFAULT ''")
+    if "mentor_feedback_by" not in la_cols:
+        c.execute("ALTER TABLE learning_actions ADD COLUMN mentor_feedback_by INTEGER REFERENCES users(id)")
+    if "mentor_feedback_at" not in la_cols:
+        c.execute("ALTER TABLE learning_actions ADD COLUMN mentor_feedback_at TEXT")
+
+    ps_cols = _table_columns(c, "placement_schedules")
+    if "interview_outcome" not in ps_cols:
+        c.execute(
+            "ALTER TABLE placement_schedules ADD COLUMN interview_outcome TEXT NOT NULL DEFAULT 'pending' "
+            "CHECK (interview_outcome IN ('pending','pass','hold','fail','no_show'))"
+        )
+    if "outcome_note" not in ps_cols:
+        c.execute("ALTER TABLE placement_schedules ADD COLUMN outcome_note TEXT NOT NULL DEFAULT ''")
+
+    c.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS student_experiences (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id        INTEGER NOT NULL REFERENCES tenants(id),
+            user_id          INTEGER NOT NULL REFERENCES users(id),
+            kind             TEXT NOT NULL CHECK (kind IN ('project','internship','research','work','leadership')),
+            title            TEXT NOT NULL,
+            organization     TEXT NOT NULL DEFAULT '',
+            role_title       TEXT NOT NULL DEFAULT '',
+            start_date       TEXT,
+            end_date         TEXT,
+            summary          TEXT NOT NULL DEFAULT '',
+            skills_used_json TEXT NOT NULL DEFAULT '[]',
+            project_url      TEXT NOT NULL DEFAULT '',
+            created_at       TEXT NOT NULL,
+            updated_at       TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_student_experiences_tenant_user
+            ON student_experiences(tenant_id, user_id);
+
+        CREATE TABLE IF NOT EXISTS mentor_assignments (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id   INTEGER NOT NULL REFERENCES tenants(id),
+            mentor_id   INTEGER NOT NULL REFERENCES users(id),
+            student_id  INTEGER NOT NULL REFERENCES users(id),
+            assigned_by INTEGER NOT NULL REFERENCES users(id),
+            status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','ended')),
+            note        TEXT NOT NULL DEFAULT '',
+            created_at  TEXT NOT NULL,
+            updated_at  TEXT NOT NULL,
+            CHECK (mentor_id <> student_id),
+            UNIQUE (tenant_id, mentor_id, student_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_mentor_assignments_tenant_mentor
+            ON mentor_assignments(tenant_id, mentor_id, status);
+
+        CREATE TABLE IF NOT EXISTS workflow_escalations (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id       INTEGER NOT NULL REFERENCES tenants(id),
+            raised_by       INTEGER NOT NULL REFERENCES users(id),
+            target_type     TEXT NOT NULL CHECK (target_type IN ('evidence','application','student','drive','coi')),
+            target_id       INTEGER NOT NULL,
+            category        TEXT NOT NULL CHECK (category IN ('stalled_review','coi_conflict','academic_discrepancy','eligibility_policy','other')),
+            summary         TEXT NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_review','resolved','dismissed')),
+            resolution_note TEXT NOT NULL DEFAULT '',
+            resolved_by     INTEGER REFERENCES users(id),
+            resolved_at     TEXT,
+            row_version     INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_workflow_escalations_tenant_status
+            ON workflow_escalations(tenant_id, status);
+
+        -- Cross-tenant and self-assignment integrity triggers
+        CREATE TRIGGER IF NOT EXISTS trg_student_exp_same_tenant_ins
+        BEFORE INSERT ON student_experiences
+        WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.user_id AND u.tenant_id = NEW.tenant_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'CROSS_TENANT_STUDENT_EXPERIENCE');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_student_exp_same_tenant_upd
+        BEFORE UPDATE ON student_experiences
+        WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.user_id AND u.tenant_id = NEW.tenant_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'CROSS_TENANT_STUDENT_EXPERIENCE');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_mentor_assign_same_tenant_ins
+        BEFORE INSERT ON mentor_assignments
+        WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.mentor_id AND u.tenant_id = NEW.tenant_id)
+          OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.student_id AND u.tenant_id = NEW.tenant_id)
+          OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.assigned_by AND u.tenant_id = NEW.tenant_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'CROSS_TENANT_MENTOR_ASSIGNMENT');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_mentor_assign_same_tenant_upd
+        BEFORE UPDATE ON mentor_assignments
+        WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.mentor_id AND u.tenant_id = NEW.tenant_id)
+          OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.student_id AND u.tenant_id = NEW.tenant_id)
+          OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.assigned_by AND u.tenant_id = NEW.tenant_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'CROSS_TENANT_MENTOR_ASSIGNMENT');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_escalations_same_tenant_ins
+        BEFORE INSERT ON workflow_escalations
+        WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.raised_by AND u.tenant_id = NEW.tenant_id)
+          OR (NEW.resolved_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.resolved_by AND u.tenant_id = NEW.tenant_id))
+        BEGIN
+            SELECT RAISE(ABORT, 'CROSS_TENANT_ESCALATION');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_escalations_same_tenant_upd
+        BEFORE UPDATE ON workflow_escalations
+        WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.raised_by AND u.tenant_id = NEW.tenant_id)
+          OR (NEW.resolved_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.resolved_by AND u.tenant_id = NEW.tenant_id))
+        BEGIN
+            SELECT RAISE(ABORT, 'CROSS_TENANT_ESCALATION');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_evidence_assigned_reviewer_ins
+        BEFORE INSERT ON evidence
+        WHEN NEW.assigned_reviewer_id IS NOT NULL AND (
+            NEW.assigned_reviewer_id = NEW.user_id
+            OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.assigned_reviewer_id AND u.tenant_id = NEW.tenant_id)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'SELF_REVIEW_OR_CROSS_TENANT_ASSIGNMENT');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_evidence_assigned_reviewer_upd
+        BEFORE UPDATE OF assigned_reviewer_id ON evidence
+        WHEN NEW.assigned_reviewer_id IS NOT NULL AND (
+            NEW.assigned_reviewer_id = NEW.user_id
+            OR NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.assigned_reviewer_id AND u.tenant_id = NEW.tenant_id)
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'SELF_REVIEW_OR_CROSS_TENANT_ASSIGNMENT');
+        END;
+        """
+    )
+
+
+def _migration_012_product_intelligence_layer(c: sqlite3.Connection) -> None:
+    """Batch 7: Learning recommendation decisions & append-only intelligence calculation snapshots."""
+    c.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS learning_recommendation_decisions (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id          INTEGER NOT NULL REFERENCES tenants(id),
+            user_id            INTEGER NOT NULL REFERENCES users(id),
+            recommendation_key TEXT NOT NULL,
+            skill              TEXT NOT NULL,
+            job_id             INTEGER REFERENCES jobs(id),
+            decision           TEXT NOT NULL CHECK (decision IN ('accepted','dismissed')),
+            learning_action_id INTEGER REFERENCES learning_actions(id),
+            reason             TEXT NOT NULL DEFAULT '',
+            engine_version     TEXT NOT NULL DEFAULT 'det-intel-v1.0',
+            decided_at         TEXT NOT NULL,
+            updated_at         TEXT NOT NULL,
+            UNIQUE (tenant_id, user_id, recommendation_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_learning_rec_decisions_tenant_user
+            ON learning_recommendation_decisions(tenant_id, user_id);
+
+        CREATE TABLE IF NOT EXISTS intelligence_snapshots (
+            id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id            INTEGER NOT NULL REFERENCES tenants(id),
+            user_id              INTEGER REFERENCES users(id),
+            actor_id             INTEGER NOT NULL REFERENCES users(id),
+            calc_kind            TEXT NOT NULL CHECK (calc_kind IN (
+                                     'skill_graph','skill_profile','skill_gap',
+                                     'placement_match','readiness','institutional_report',
+                                     'fairness_audit','recommendation_decision'
+                                 )),
+            engine_version       TEXT NOT NULL,
+            input_digest_sha256  TEXT NOT NULL,
+            output_digest_sha256 TEXT NOT NULL,
+            rule_versions_json   TEXT NOT NULL DEFAULT '{}',
+            summary_json         TEXT NOT NULL DEFAULT '{}',
+            created_at           TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_intel_snapshots_tenant_kind
+            ON intelligence_snapshots(tenant_id, calc_kind, id);
+
+        CREATE TRIGGER IF NOT EXISTS trg_lrd_same_tenant_ins
+        BEFORE INSERT ON learning_recommendation_decisions
+        WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.user_id AND u.tenant_id = NEW.tenant_id)
+          OR (NEW.job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = NEW.job_id AND j.tenant_id = NEW.tenant_id))
+          OR (NEW.learning_action_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM learning_actions la WHERE la.id = NEW.learning_action_id AND la.tenant_id = NEW.tenant_id))
+        BEGIN
+            SELECT RAISE(ABORT, 'CROSS_TENANT_RECOMMENDATION_DECISION');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_lrd_same_tenant_upd
+        BEFORE UPDATE ON learning_recommendation_decisions
+        WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.user_id AND u.tenant_id = NEW.tenant_id)
+          OR (NEW.job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = NEW.job_id AND j.tenant_id = NEW.tenant_id))
+          OR (NEW.learning_action_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM learning_actions la WHERE la.id = NEW.learning_action_id AND la.tenant_id = NEW.tenant_id))
+        BEGIN
+            SELECT RAISE(ABORT, 'CROSS_TENANT_RECOMMENDATION_DECISION');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_intel_snap_same_tenant_ins
+        BEFORE INSERT ON intelligence_snapshots
+        WHEN NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.actor_id AND u.tenant_id = NEW.tenant_id)
+          OR (NEW.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = NEW.user_id AND u.tenant_id = NEW.tenant_id))
+        BEGIN
+            SELECT RAISE(ABORT, 'CROSS_TENANT_INTELLIGENCE_SNAPSHOT');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_intel_snap_no_update
+        BEFORE UPDATE ON intelligence_snapshots
+        BEGIN
+            SELECT RAISE(ABORT, 'INTELLIGENCE_SNAPSHOT_IMMUTABLE');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_intel_snap_no_delete
+        BEFORE DELETE ON intelligence_snapshots
+        BEGIN
+            SELECT RAISE(ABORT, 'INTELLIGENCE_SNAPSHOT_IMMUTABLE');
+        END;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "001_legacy_baseline", _migration_001_legacy_baseline),
     (2, "002_production_hardening_and_triggers", _migration_002_production_hardening),
@@ -1393,6 +1641,8 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (8, "008_security_audit_and_ops_hardening", _migration_008_security_audit_and_ops_hardening),
     (9, "009_concurrency_and_reviewer_coi", _migration_009_concurrency_and_reviewer_coi),
     (10, "010_shared_rate_limits_and_storage_meta", _migration_010_shared_rate_limits_and_storage_meta),
+    (11, "011_product_completion_and_workflows", _migration_011_product_completion_and_workflows),
+    (12, "012_product_intelligence_layer", _migration_012_product_intelligence_layer),
 ]
 
 

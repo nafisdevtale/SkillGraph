@@ -97,12 +97,15 @@ CREATE TABLE IF NOT EXISTS evidence (
     validity_days          INTEGER CHECK (validity_days IS NULL OR validity_days BETWEEN 30 AND 730),
     reverification_note    TEXT NOT NULL DEFAULT '',
     supersedes_evidence_id BIGINT,
+    assigned_reviewer_id   BIGINT,
     row_version            INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
     UNIQUE (tenant_id, id),
     CHECK (verified_by IS NULL OR verified_by <> user_id),
+    CHECK (assigned_reviewer_id IS NULL OR assigned_reviewer_id <> user_id),
     CHECK (supersedes_evidence_id IS NULL OR supersedes_evidence_id <> id),
     FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
     FOREIGN KEY (tenant_id, verified_by) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, assigned_reviewer_id) REFERENCES users(tenant_id, id),
     FOREIGN KEY (tenant_id, supersedes_evidence_id) REFERENCES evidence(tenant_id, id) DEFERRABLE INITIALLY DEFERRED
 );
 
@@ -129,8 +132,10 @@ CREATE TABLE IF NOT EXISTS student_profiles (
     headline        TEXT NOT NULL DEFAULT '',
     bio             TEXT NOT NULL DEFAULT '',
     portfolio_url   TEXT NOT NULL DEFAULT '',
-    target_roles    JSONB NOT NULL DEFAULT '[]'::jsonb,
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    target_roles     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    degree_programme TEXT NOT NULL DEFAULT '',
+    current_semester INTEGER CHECK (current_semester IS NULL OR current_semester BETWEEN 1 AND 12),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
 );
 
@@ -225,6 +230,8 @@ CREATE TABLE IF NOT EXISTS placement_schedules (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     row_version         INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+    interview_outcome   TEXT NOT NULL DEFAULT 'pending' CHECK (interview_outcome IN ('pending','pass','hold','fail','no_show')),
+    outcome_note        TEXT NOT NULL DEFAULT '',
     UNIQUE (tenant_id, id),
     FOREIGN KEY (tenant_id, application_id) REFERENCES applications(tenant_id, id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
@@ -334,11 +341,15 @@ CREATE TABLE IF NOT EXISTS learning_actions (
     status              TEXT NOT NULL DEFAULT 'planned'
                         CHECK (status IN ('planned','in_progress','completed','evidence_submitted')),
     completion_notes    TEXT NOT NULL DEFAULT '',
+    mentor_feedback     TEXT NOT NULL DEFAULT '',
+    mentor_feedback_by  BIGINT,
+    mentor_feedback_at  TIMESTAMPTZ,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (tenant_id, id),
     FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
-    FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id)
+    FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
+    FOREIGN KEY (tenant_id, mentor_feedback_by) REFERENCES users(tenant_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS learning_action_evidence (
@@ -621,6 +632,125 @@ CREATE TABLE IF NOT EXISTS shared_rate_limit_counters (
 CREATE INDEX IF NOT EXISTS idx_rate_limit_expires
     ON shared_rate_limit_counters(expires_at);
 
+-- Batch 6: Student experiences, mentor assignments, and workflow escalations
+CREATE TABLE IF NOT EXISTS student_experiences (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        BIGINT NOT NULL REFERENCES tenants(id),
+    user_id          BIGINT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('project','internship','research','work','leadership')),
+    title            TEXT NOT NULL,
+    organization     TEXT NOT NULL DEFAULT '',
+    role_title       TEXT NOT NULL DEFAULT '',
+    start_date       DATE,
+    end_date         DATE,
+    summary          TEXT NOT NULL DEFAULT '',
+    skills_used_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    project_url      TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, id),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_student_experiences_tenant_user
+    ON student_experiences(tenant_id, user_id);
+
+CREATE TABLE IF NOT EXISTS mentor_assignments (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   BIGINT NOT NULL REFERENCES tenants(id),
+    mentor_id   BIGINT NOT NULL,
+    student_id  BIGINT NOT NULL,
+    assigned_by BIGINT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','ended')),
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (mentor_id <> student_id),
+    UNIQUE (tenant_id, mentor_id, student_id),
+    FOREIGN KEY (tenant_id, mentor_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, student_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, assigned_by) REFERENCES users(tenant_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mentor_assignments_tenant_mentor
+    ON mentor_assignments(tenant_id, mentor_id, status);
+
+CREATE TABLE IF NOT EXISTS workflow_escalations (
+    id              BIGSERIAL PRIMARY KEY,
+    tenant_id       BIGINT NOT NULL REFERENCES tenants(id),
+    raised_by       BIGINT NOT NULL,
+    target_type     TEXT NOT NULL CHECK (target_type IN ('evidence','application','student','drive','coi')),
+    target_id       BIGINT NOT NULL,
+    category        TEXT NOT NULL CHECK (category IN ('stalled_review','coi_conflict','academic_discrepancy','eligibility_policy','other')),
+    summary         TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_review','resolved','dismissed')),
+    resolution_note TEXT NOT NULL DEFAULT '',
+    resolved_by     BIGINT,
+    resolved_at     TIMESTAMPTZ,
+    row_version     INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, raised_by) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, resolved_by) REFERENCES users(tenant_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_escalations_tenant_status
+    ON workflow_escalations(tenant_id, status);
+
+-- Batch 7: Learning recommendation decisions & append-only intelligence calculation snapshots
+CREATE TABLE IF NOT EXISTS learning_recommendation_decisions (
+    id                 BIGSERIAL PRIMARY KEY,
+    tenant_id          BIGINT NOT NULL REFERENCES tenants(id),
+    user_id            BIGINT NOT NULL,
+    recommendation_key TEXT NOT NULL,
+    skill              TEXT NOT NULL,
+    job_id             BIGINT,
+    decision           TEXT NOT NULL CHECK (decision IN ('accepted','dismissed')),
+    learning_action_id BIGINT,
+    reason             TEXT NOT NULL DEFAULT '',
+    engine_version     TEXT NOT NULL DEFAULT 'det-intel-v1.0',
+    decided_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, user_id, recommendation_key),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, job_id) REFERENCES jobs(tenant_id, id),
+    FOREIGN KEY (tenant_id, learning_action_id) REFERENCES learning_actions(tenant_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_learning_rec_decisions_tenant_user
+    ON learning_recommendation_decisions(tenant_id, user_id);
+
+CREATE TABLE IF NOT EXISTS intelligence_snapshots (
+    id                   BIGSERIAL PRIMARY KEY,
+    tenant_id            BIGINT NOT NULL REFERENCES tenants(id),
+    user_id              BIGINT,
+    actor_id             BIGINT NOT NULL,
+    calc_kind            TEXT NOT NULL CHECK (calc_kind IN (
+                             'skill_graph','skill_profile','skill_gap',
+                             'placement_match','readiness','institutional_report',
+                             'fairness_audit','recommendation_decision'
+                         )),
+    engine_version       TEXT NOT NULL,
+    input_digest_sha256  TEXT NOT NULL,
+    output_digest_sha256 TEXT NOT NULL,
+    rule_versions_json   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    summary_json         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (tenant_id, user_id) REFERENCES users(tenant_id, id),
+    FOREIGN KEY (tenant_id, actor_id) REFERENCES users(tenant_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_intel_snapshots_tenant_kind
+    ON intelligence_snapshots(tenant_id, calc_kind, id);
+
+DROP TRIGGER IF EXISTS trg_intel_snap_no_update ON intelligence_snapshots;
+CREATE TRIGGER trg_intel_snap_no_update BEFORE UPDATE ON intelligence_snapshots
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
+DROP TRIGGER IF EXISTS trg_intel_snap_no_delete ON intelligence_snapshots;
+CREATE TRIGGER trg_intel_snap_no_delete BEFORE DELETE ON intelligence_snapshots
+    FOR EACH ROW EXECUTE FUNCTION skillgraph.reject_audit_mutation();
+
 -- PostgreSQL self-review DB enforcement on mock_reviews matching SQLite trigger parity
 CREATE OR REPLACE FUNCTION skillgraph.reject_mock_self_review()
 RETURNS TRIGGER LANGUAGE plpgsql SET search_path = pg_catalog, skillgraph, pg_temp AS $$
@@ -731,7 +861,8 @@ BEGIN
         'placement_offers','offer_outcomes_audit','appeals','learning_progress',
         'learning_actions','learning_action_evidence','eligibility_decisions',
         'consent_history','mocks','mock_reviews','audit_events','idempotency_records',
-        'reviewer_coi_declarations'
+        'reviewer_coi_declarations','student_experiences','mentor_assignments','workflow_escalations',
+        'learning_recommendation_decisions','intelligence_snapshots'
     ]
     LOOP
         EXECUTE format('ALTER TABLE skillgraph.%I ENABLE ROW LEVEL SECURITY', tbl);
@@ -766,15 +897,19 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     jobs, applications, placement_schedules, placement_offers, appeals,
     learning_progress, learning_actions, learning_action_evidence,
     consent_history, mocks, mock_reviews, idempotency_records, reviewer_coi_declarations,
+    student_experiences, mentor_assignments, workflow_escalations,
+    learning_recommendation_decisions,
     shared_rate_limit_counters
 TO skillgraph_app;
 GRANT SELECT, INSERT ON
     audit_events, platform_audit_events, security_failure_audit, eligibility_decisions,
-    application_stage_transitions, schedule_history, offer_outcomes_audit
+    application_stage_transitions, schedule_history, offer_outcomes_audit,
+    intelligence_snapshots
 TO skillgraph_app;
 REVOKE UPDATE, DELETE, TRUNCATE ON
     audit_events, platform_audit_events, security_failure_audit, eligibility_decisions,
-    application_stage_transitions, schedule_history, offer_outcomes_audit
+    application_stage_transitions, schedule_history, offer_outcomes_audit,
+    intelligence_snapshots
 FROM skillgraph_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA skillgraph TO skillgraph_app;
 

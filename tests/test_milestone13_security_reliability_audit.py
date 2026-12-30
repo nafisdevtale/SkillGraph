@@ -386,24 +386,24 @@ def test_migrations_interrupted_recovery_and_ops_failure_matrix(monkeypatch):
         dbp = base / "mig.db"
         conn = sqlite3.connect(str(dbp))
         try:
-            # Simulate interruption during migration 10: inject failing migration 10, ensure partial fail keeps version=9
-            orig_mig10 = migrations.MIGRATIONS[-1]
+            # Simulate interruption during latest migration: ensure partial fail keeps prior version
+            orig_mig = migrations.MIGRATIONS[-1]
             def _boom(_c):
                 raise RuntimeError("simulated_mid_migration_crash")
 
-            migrations.MIGRATIONS[-1] = (orig_mig10[0], orig_mig10[1], _boom)
+            migrations.MIGRATIONS[-1] = (orig_mig[0], orig_mig[1], _boom)
             try:
                 with pytest.raises(RuntimeError, match="simulated_mid_migration_crash"):
                     migrations.apply_migrations(conn)
             finally:
-                migrations.MIGRATIONS[-1] = orig_mig10
+                migrations.MIGRATIONS[-1] = orig_mig
 
             applied_mid = [m["version"] for m in migrations.get_applied_migrations(conn)]
-            assert applied_mid == list(range(1, 10))
+            assert applied_mid == list(range(1, len(migrations.MIGRATIONS)))
 
-            # Retry recovers cleanly to 10 with zero corruption
+            # Retry recovers cleanly with zero corruption
             ran = migrations.apply_migrations(conn)
-            assert ran == ["010_shared_rate_limits_and_storage_meta"]
+            assert ran == [orig_mig[1]]
             assert [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()] == ["ok"]
             assert len(conn.execute("PRAGMA foreign_key_check").fetchall()) == 0
         finally:
@@ -442,10 +442,10 @@ def test_postgres_pool_isolation_timeouts_rollback_and_rls_adversarial(monkeypat
         store.init_db()
 
         try:
-            # 1) All 24 tenant-scoped tables must have ENABLE + FORCE RLS active
+            # 1) All 27 tenant-scoped tables must have ENABLE + FORCE RLS active
             rd = store.check_db_readiness()
             assert rd["rls_active"] is True
-            assert rd["rls_tables_verified"] == rd["rls_tables_expected"] == 24
+            assert rd["rls_tables_verified"] == rd["rls_tables_expected"] == 29
 
             # 2) Adversarial GUC values fail closed to NULL instead of throwing SQL 22P02 error
             with store.connection(tenant_id=None) as c:

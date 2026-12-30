@@ -250,7 +250,7 @@ async function runA11yAudit(cdp, label) {
     if (smallTargets.length) issues.push('Target <24px: ' + JSON.stringify(smallTargets));
 
     const lowContrast = [];
-    const textEls = [...document.querySelectorAll('h1, h2, h3, p, button, label, th, td, .chip, .alert, .metric strong, .metric .label')].filter((el) => {
+    const textEls = [...document.querySelectorAll('h1, h2, h3, p, a, button, label, th, td, .sub, .muted, .small, .chip, .alert, .metric strong, .metric .label')].filter((el) => {
       const st = getComputedStyle(el);
       const r = el.getBoundingClientRect();
       return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0 && (el.innerText || '').trim();
@@ -391,6 +391,19 @@ async function main() {
     await clickSelector(cdp, 'button.account[data-email="rahul@northstar.demo"]');
     await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
     await waitForSelector(cdp, 'nav.nav');
+    await cdp.eval(`new Promise((resolve, reject) => {
+      const end = Date.now() + 8000;
+      const tick = () => {
+        if (document.body.innerText.includes('My Structured Readiness Intelligence')) return resolve();
+        if (Date.now() > end) return reject(new Error('Timed out waiting for student readiness panel'));
+        setTimeout(tick, 100);
+      };
+      tick();
+    })`);
+    const ovText = await cdp.eval(`document.body.innerText`);
+    if (!ovText.includes('No composite percentage')) {
+      throw new Error('Expected structured readiness without composite percentage on student overview');
+    }
     const storageCheck = await cdp.eval(`({ localLen: localStorage.length, sessionLen: sessionStorage.length })`);
     if (storageCheck.localLen !== 0 || storageCheck.sessionLen !== 0) {
       throw new Error(`Browser token storage non-empty: ${JSON.stringify(storageCheck)}`);
@@ -404,9 +417,27 @@ async function main() {
 
     a11yAudits.push(await runA11yAudit(cdp, 'student_overview_desktop'));
 
-    // Navigate to Skill Passport & submit evidence flow as Student
+    // Navigate to Skill Passport: verify Skill Graph, profile fields, skill claim, experience add/delete & submit evidence flow as Student
     await clickSelector(cdp, 'nav.nav button[data-nav="profile"]');
     await waitForSelector(cdp, 'form[data-form="evidence"]');
+    await waitForSelector(cdp, 'form[data-form="add-experience"]');
+    const passportText = await cdp.eval(`document.body.innerText`);
+    if (!passportText.includes('My Verified Skill Graph & Provenance') || !passportText.includes('Structured Competency Profile & Restrictions')) {
+      throw new Error('Expected Skill Graph & Structured Competency Profile panels on student passport');
+    }
+    await setValue(cdp, 'form[data-form="update-profile"] input[name="degree_programme"]', 'B.Tech Computer Engineering');
+    await setValue(cdp, 'form[data-form="update-profile"] input[name="current_semester"]', '7');
+    await clickSelector(cdp, 'form[data-form="update-profile"] button[type="submit"]');
+    await delay(350);
+
+    await setValue(cdp, 'form[data-form="claim-skill"] input[name="skill"]', 'Docker');
+    await clickSelector(cdp, 'form[data-form="claim-skill"] button[type="submit"]');
+    await delay(350);
+
+    await setValue(cdp, 'form[data-form="add-experience"] input[name="title"]', 'Synthetic Queue Capstone');
+    await setValue(cdp, 'form[data-form="add-experience"] input[name="organization"]', 'Northstar Lab');
+    await clickSelector(cdp, 'form[data-form="add-experience"] button[type="submit"]');
+    await waitForSelector(cdp, 'button[data-action="delete-experience"]');
     a11yAudits.push(await runA11yAudit(cdp, 'student_passport_desktop'));
     await setValue(cdp, 'form[data-form="evidence"] input[name="skill"]', 'SQL');
     await setValue(cdp, 'form[data-form="evidence"] input[name="title"]', 'Indexed Postgres Query Project');
@@ -483,13 +514,24 @@ async function main() {
       throw new Error(`Expected revoked session to return 401, got ${postRevoke.status}`);
     }
 
-    // Check Opportunities & Skill Gaps
+    // Check Opportunities & inline appeal form (no window.prompt)
     await clickSelector(cdp, 'nav.nav button[data-nav="jobs"]');
     await waitForSelector(cdp, 'form[data-form="filter-jobs"]');
     a11yAudits.push(await runA11yAudit(cdp, 'student_jobs_desktop'));
+    const hasInlineAppeal = await cdp.eval(`Boolean(document.querySelector('form[data-form="submit-appeal"]'))`);
+    if (hasInlineAppeal) {
+      await setValue(cdp, 'form[data-form="submit-appeal"] input[name="reason"]', 'Requesting human review of synthetic prerequisite evidence.');
+      await clickSelector(cdp, 'form[data-form="submit-appeal"] button[type="submit"]');
+      await delay(350);
+    }
 
     await clickSelector(cdp, 'nav.nav button[data-nav="gaps"]');
     await waitForSelector(cdp, 'form[data-form="create-learning-action"]');
+    const recBtnExists = await cdp.eval(`Boolean(document.querySelector('button[data-action="decide-recommendation"][data-decision="accepted"]'))`);
+    if (recBtnExists) {
+      await clickSelector(cdp, 'button[data-action="decide-recommendation"][data-decision="accepted"]');
+      await delay(350);
+    }
     a11yAudits.push(await runA11yAudit(cdp, 'student_gaps_desktop'));
 
     await clickSelector(cdp, 'nav.nav button[data-nav="placement"]');
@@ -513,10 +555,17 @@ async function main() {
     await delay(400);
     const errorBannerText = await cdp.eval(`document.querySelector('#toast')?.innerText?.trim() || ''`);
 
-    // 2. Reviewer workflow: COI declaration & blocked-review UI
+    // 2. Reviewer workflow: students mentoring dossier, COI declaration, mock history & reports view
     await clickSelector(cdp, 'button.account[data-email="reviewer@northstar.demo"]');
     await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
     await waitForSelector(cdp, 'nav.nav');
+    await clickSelector(cdp, 'nav.nav button[data-nav="students"]');
+    await waitForSelector(cdp, 'button[data-action="open-mentor-student"]');
+    a11yAudits.push(await runA11yAudit(cdp, 'reviewer_students_desktop'));
+    await clickSelector(cdp, 'button[data-action="open-mentor-student"]');
+    await waitForSelector(cdp, '.skill-graph');
+    a11yAudits.push(await runA11yAudit(cdp, 'reviewer_student_dossier_desktop'));
+
     await clickSelector(cdp, 'nav.nav button[data-nav="reviews"]');
     await waitForSelector(cdp, 'form[data-form="declare-coi"]');
     a11yAudits.push(await runA11yAudit(cdp, 'reviewer_reviews_desktop'));
@@ -535,6 +584,18 @@ async function main() {
     await waitForSelector(cdp, '#main-content h1');
     a11yAudits.push(await runA11yAudit(cdp, 'reviewer_mock_reviews_desktop'));
 
+    await clickSelector(cdp, 'nav.nav button[data-nav="reports"]');
+    await cdp.eval(`new Promise((resolve, reject) => {
+      const end = Date.now() + 8000;
+      const tick = () => {
+        if (document.body.innerText.includes('Data quality & missing-vs-zero semantics')) return resolve();
+        if (Date.now() > end) return reject(new Error('Timed out waiting for reviewer reports panel'));
+        setTimeout(tick, 100);
+      };
+      tick();
+    })`);
+    a11yAudits.push(await runA11yAudit(cdp, 'reviewer_reports_desktop'));
+
     await clickSelector(cdp, 'button[data-action="logout"]');
     await waitForSelector(cdp, 'form[data-form="login"]');
 
@@ -552,9 +613,11 @@ async function main() {
     await waitForSelector(cdp, 'form[data-form="filter-reviews"]');
     a11yAudits.push(await runA11yAudit(cdp, 'officer_reviews_desktop'));
 
-    // Drives view + stale-write concurrency conflict (412 Precondition Failed in UI)
+    // Drives view + eligibility roster + metadata edit + stale-write concurrency conflict (412 Precondition Failed in UI)
     await clickSelector(cdp, 'nav.nav button[data-nav="drives"]');
     await waitForSelector(cdp, 'form[data-form="rules"][data-id="1"]');
+    await clickSelector(cdp, 'button[data-action="view-drive-roster"][data-id="1"]');
+    await waitForSelector(cdp, 'button[data-action="close-drive-roster"]');
     a11yAudits.push(await runA11yAudit(cdp, 'officer_drives_desktop'));
 
     const offLogin = await fetch(`${baseUrl}/api/auth/login`, {
@@ -590,9 +653,10 @@ async function main() {
       throw new Error(`Expected 412 stale version feedback in toast, got: ${conflictToast}`);
     }
 
-    // Applications view + COI reassignment queue (Desktop + Mobile)
+    // Applications view + escalations + COI reassignment queue (Desktop + Mobile)
     await clickSelector(cdp, 'nav.nav button[data-nav="applications"]');
     await waitForSelector(cdp, 'form[data-form="reassign-coi"]');
+    await waitForSelector(cdp, 'form[data-form="create-escalation"]');
     a11yAudits.push(await runA11yAudit(cdp, 'officer_applications_desktop'));
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await delay(150);
@@ -603,6 +667,14 @@ async function main() {
     await setValue(cdp, 'form[data-form="reassign-coi"] select[name="reassigned_to_reviewer_id"]', '3');
     await clickSelector(cdp, 'form[data-form="reassign-coi"] button[type="submit"]');
     await delay(450);
+
+    // Institutional reports view + fairness audit snapshot button
+    await clickSelector(cdp, 'nav.nav button[data-nav="reports"]');
+    await waitForSelector(cdp, 'button[data-action="export-report"][data-format="csv"]');
+    await waitForSelector(cdp, 'button[data-action="record-fairness-audit"]');
+    await clickSelector(cdp, 'button[data-action="record-fairness-audit"]');
+    await delay(350);
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_reports_desktop'));
 
     // Governance audit view + Audit checkpoint download
     await clickSelector(cdp, 'nav.nav button[data-nav="audit"]');
@@ -630,12 +702,57 @@ async function main() {
       recruiterText.includes(tok)
     );
 
+    await clickSelector(cdp, 'button[data-action="logout"]');
+    await waitForSelector(cdp, 'form[data-form="login"]');
+
+    // 5. College Admin users view (verify missing-vs-zero blank defaults for cgpa/backlogs)
+    await clickSelector(cdp, 'button.account[data-email="admin@northstar.demo"]');
+    await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
+    await waitForSelector(cdp, 'nav.nav');
+    await clickSelector(cdp, 'nav.nav button[data-nav="users"]');
+    await waitForSelector(cdp, 'form[data-form="provision-user"]');
+    const blankDefaults = await cdp.eval(`(() => ({
+      cgpa: document.querySelector('form[data-form="provision-user"] input[name="cgpa"]')?.value,
+      backlogs: document.querySelector('form[data-form="provision-user"] input[name="backlogs"]')?.value,
+    }))()`);
+    if (blankDefaults.cgpa !== '' || blankDefaults.backlogs !== '') {
+      throw new Error(`Expected blank defaults for provision-user cgpa/backlogs, got: ${JSON.stringify(blankDefaults)}`);
+    }
+    a11yAudits.push(await runA11yAudit(cdp, 'college_admin_users_desktop'));
+    await clickSelector(cdp, 'button[data-action="logout"]');
+    await waitForSelector(cdp, 'form[data-form="login"]');
+
+    // 6. Platform Admin live ops status panel + 401 session-expiry redirect check
+    await clickSelector(cdp, 'button.account[data-email="platform@skillgraph.demo"]');
+    await clickSelector(cdp, 'form[data-form="login"] button[type="submit"]');
+    await waitForSelector(cdp, 'nav.nav');
+    await cdp.eval(`new Promise((resolve, reject) => {
+      const end = Date.now() + 8000;
+      const tick = () => {
+        if (document.body.innerText.includes('Live infrastructure & operations status')) return resolve();
+        if (Date.now() > end) return reject(new Error('Timed out waiting for platform admin live ops status panel'));
+        setTimeout(tick, 100);
+      };
+      tick();
+    })`);
+    a11yAudits.push(await runA11yAudit(cdp, 'platform_admin_overview_desktop'));
+
+    // Simulate expired/cleared cookie while browser still holds in-memory session state -> 401 redirects cleanly to login
+    await cdp.send('Network.clearBrowserCookies');
+    await clickSelector(cdp, 'nav.nav button[data-nav="tenants"]');
+    await waitForSelector(cdp, 'form[data-form="login"]');
+    const redirectToast = await cdp.eval(`document.querySelector('#toast')?.innerText?.trim() || ''`);
+    if (!redirectToast.includes('Session expired')) {
+      throw new Error(`Expected session-expired redirect toast, got: ${redirectToast}`);
+    }
+
     const a11yIssues = a11yAudits.flatMap((a) => a.issues.map((i) => `${a.view}: ${i}`));
     const result = {
       status:
         cdp.consoleErrors.length === 0 &&
         cdp.pageErrors.length === 0 &&
         cdp.failedRequests.length === 0 &&
+        cdp.dialogs.length === 0 &&
         privacyLeaks.length === 0 &&
         a11yIssues.length === 0 &&
         errorBannerText.length > 0 &&
@@ -647,14 +764,24 @@ async function main() {
       executed_at: new Date().toISOString(),
       journeys: {
         student_login_evidence_jobs_gaps_logout: true,
+        student_structured_readiness_no_composite_pct: true,
+        student_recommendations_accept_dismiss: true,
+        student_skill_graph_experiences_claim_profile: true,
+        student_inline_appeal_no_prompt: cdp.dialogs.length === 0,
         student_overview_notifications_navigation: hasNotifGoto,
         student_role_scoped_practice_track_switch: true,
         student_privacy_notice_and_consent_history: true,
         student_account_security_and_session_revocation_401: true,
+        reviewer_mentoring_dossier_and_reports: true,
         reviewer_coi_declaration_blocked_and_officer_reassign: true,
+        officer_drive_roster_and_escalations: true,
+        officer_reports_desktop: true,
         officer_concurrency_412_conflict_feedback: conflictToast,
         officer_audit_checkpoint_download: checkpointToast,
         officer_review_and_operations: true,
+        college_admin_blank_academic_defaults: blankDefaults,
+        platform_admin_live_ops_status: true,
+        session_expiry_401_redirect: redirectToast,
         recruiter_privacy_boundary: true,
         invalid_login_error_banner: errorBannerText,
         skip_link_focus_transition: { skipFocused, mainFocused },

@@ -60,6 +60,11 @@ _PG_TABLES_WITH_ID = frozenset({
     "security_failure_audit",
     "idempotency_records",
     "reviewer_coi_declarations",
+    "student_experiences",
+    "mentor_assignments",
+    "workflow_escalations",
+    "learning_recommendation_decisions",
+    "intelligence_snapshots",
 })
 _INSERT_INTO_RE = re.compile(r"^\s*INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([a-zA-Z0-9_.]+)", re.IGNORECASE)
 
@@ -142,7 +147,8 @@ _TENANT_SCOPED_PG_TABLES = (
     "placement_offers", "offer_outcomes_audit", "appeals", "learning_progress",
     "learning_actions", "learning_action_evidence", "eligibility_decisions",
     "consent_history", "mocks", "mock_reviews", "audit_events", "idempotency_records",
-    "reviewer_coi_declarations",
+    "reviewer_coi_declarations", "student_experiences", "mentor_assignments", "workflow_escalations",
+    "learning_recommendation_decisions", "intelligence_snapshots",
 )
 
 
