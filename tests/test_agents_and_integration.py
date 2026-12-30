@@ -188,7 +188,7 @@ def test_engines_rise_agents_api_end_to_end(tmp_path, monkeypatch):
         rn = client.post(
             "/api/engines/ucev/nodes",
             headers={"X-CSRF-Token": csrf_st},
-            json={"node_key": "ev-1", "node_type": "EVIDENCE", "record_kind": "HISTORICAL_CONTRIBUTION"},
+            json={"node_key": "ev-1", "node_type": "EVIDENCE", "record_kind": "HISTORICAL_CONTRIBUTION", "status": "SUBMITTED"},
         )
         assert rn.status_code == 200, rn.text
 

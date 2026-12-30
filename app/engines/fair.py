@@ -23,6 +23,7 @@ Implements normative contracts from R25.12 (05_Engine_Mathematics.md),
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from .common import (
@@ -59,25 +60,58 @@ DISPOSITIONS = frozenset({
 PROTECTED_AND_PROXY_ATTRIBUTES = frozenset({
     "gender",
     "caste",
+    "subcaste",
+    "category",
     "religion",
     "community",
     "family_income",
     "socioeconomic_status",
     "home_district",
+    "home_state",
     "pincode",
+    "address",
     "institution_tier",
     "college_brand",
+    "college_name",
     "career_break_reason",
     "age",
     "date_of_birth",
+    "dob",
     "disability_details",
     "marital_status",
     "parent_occupation",
     "photo_url",
+    "name",
     "full_name",
+    "student_name",
+    "learner_name",
+    "first_name",
+    "last_name",
+    "surname",
     "email",
     "phone",
+    "mobile",
 })
+
+_NORMALIZED_PROTECTED = frozenset(re.sub(r"[^a-z0-9]", "", k.lower()) for k in PROTECTED_AND_PROXY_ATTRIBUTES)
+
+
+def _strip_protected_recursive(value: Any, dropped: set[str], *, path: str = "", depth: int = 0) -> Any:
+    if depth > 32:
+        raise EngineError("Attribute nesting too deep for safe blind-mode sanitization.", code="FAIR_SANITIZE_DEPTH", http_status=422)
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            norm = re.sub(r"[^a-z0-9]", "", ks.lower())
+            if norm in _NORMALIZED_PROTECTED:
+                dropped.add(ks)
+                continue
+            cleaned[ks] = _strip_protected_recursive(v, dropped, path=f"{path}.{ks}" if path else ks, depth=depth + 1)
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_protected_recursive(item, dropped, path=f"{path}[]", depth=depth + 1) for item in value]
+    return value
 
 K_SUPPRESSION_FLOOR = 3
 
@@ -360,13 +394,11 @@ def apply_selective_disclosure(
         else:
             disclosed_rows.append(dict(row))
 
-    masked_attrs: dict[str, Any] = {}
-    dropped_proxy_keys: list[str] = []
-    for k, v in (learner_attributes or {}).items():
-        if blind_mode and str(k).strip().lower() in PROTECTED_AND_PROXY_ATTRIBUTES:
-            dropped_proxy_keys.append(str(k))
-        else:
-            masked_attrs[str(k)] = v
+    dropped_proxy_keys: set[str] = set()
+    if blind_mode:
+        masked_attrs = _strip_protected_recursive(learner_attributes or {}, dropped_proxy_keys)
+    else:
+        masked_attrs = dict(learner_attributes or {})
 
     return {
         "blind_mode": blind_mode,

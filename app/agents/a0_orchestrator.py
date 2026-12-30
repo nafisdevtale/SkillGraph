@@ -1,21 +1,29 @@
 """A0 — Central Orchestrator (advisory routing & budget checks only; NO superuser, NO A7 routing)."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from ..engines.common import A7MandatorilyDisabledError
+from ..engines.common import A7MandatorilyDisabledError, EngineError
 
 
 def route_intent(intent_text: str, requested_agent: str | None = None) -> dict[str, Any]:
     """Deterministically map learner/assessor intent to an advisory specialist (never A7)."""
-    if requested_agent == "A7":
+    norm_req = (requested_agent or "").strip().upper()
+    if norm_req == "A7":
         raise A7MandatorilyDisabledError(
             "A0 refuses to route any request to A7 (MANDATORILY_DISABLED).",
             code="A7_ROUTING_FORBIDDEN",
         )
-    text = (intent_text or "").lower()
-    if requested_agent in {"A0", "A1", "A2", "A3", "A4", "A5", "A6"}:
-        return {"routed_agent": requested_agent, "suggested_purpose": _default_purpose(requested_agent), "blocked_reason": None}
+    if norm_req:
+        if norm_req in {"A0", "A1", "A2", "A3", "A4", "A5", "A6"}:
+            return {"routed_agent": norm_req, "suggested_purpose": _default_purpose(norm_req), "blocked_reason": None}
+        raise EngineError(
+            f"Unknown requested_agent '{requested_agent}'; allowed targets are A0-A6 (A7 is MANDATORILY_DISABLED).",
+            code="UNKNOWN_AGENT_TARGET",
+            http_status=422,
+        )
+    text = re.sub(r"\s+", " ", (intent_text or "")).lower()
     if any(k in text for k in ("evidence", "upload", "repo", "commit", "artifact", "metadata")):
         return {"routed_agent": "A1", "suggested_purpose": "PARSE_ARTIFACT_METADATA", "blocked_reason": None}
     if any(k in text for k in ("rubric", "uncertainty", "verify", "probe", "bars")):

@@ -731,6 +731,24 @@ async function submitForm(form) {
       notify('RISE shared facility registered');
       return render();
     }
+    if (t === 'rise-capacity') {
+      await api(`/engines/rise/facilities/${id}/capacity`, { method: 'POST', body: { expected_version: Number(d.expected_version), new_capacity: Number(d.new_capacity) } });
+      notify('RISE facility capacity reconciled');
+      return render();
+    }
+    if (t === 'rise-proof') {
+      await api(`/engines/rise/reservations/${id}/execution-proof`, {
+        method: 'POST',
+        body: {
+          token_digest_sha256: d.token_digest_sha256,
+          actual_start_utc: d.actual_start_utc,
+          actual_end_utc: d.actual_end_utc,
+          nda_safe_feedback: d.nda_safe_feedback || '',
+        },
+      });
+      notify('RISE supervisor execution proof verified');
+      return render();
+    }
     if (t === 'login') {
       const r = await api('/auth/login', { method: 'POST', body: d, ignoreAuthRedirect: true });
       csrfToken = r.csrf_token || '';
@@ -1408,7 +1426,7 @@ root.addEventListener('click', async e => {
     if (act === 'ucev-resolve') {
       await api(`/engines/ucev/contradictions/${b.dataset.id}/resolve`, {
         method: 'POST',
-        body: { expected_version: Number(b.dataset.ver), status: 'RESOLVED', resolution_note: 'Reviewed by authorized human assessor.', coi_cleared: true, has_verified_evidence: true },
+        body: { expected_version: Number(b.dataset.ver), status: 'RESOLVED', resolution_note: 'Reviewed by authorized human assessor.' },
       });
       notify('Contradiction resolved by human reviewer');
       return render();
@@ -1450,10 +1468,35 @@ root.addEventListener('click', async e => {
       notify('RISE reservation cancelled');
       return render();
     }
-    if (act === 'agent-preview-a0') {
-      const purp = me.role === 'reviewer' ? 'EXPLAIN_WORKFLOW_STEP' : 'ROUTE_INTENT';
-      lastAgentPreview = await api('/agents/invoke', { method: 'POST', body: { agent_id: 'A0', purpose: purp, payload: { intent_text: 'help me understand my skill gap plan' } } });
-      notify('A0 deterministic fallback preview generated');
+    if (act === 'rise-safety-hold') {
+      await api(`/engines/rise/facilities/${b.dataset.id}/availability`, {
+        method: 'POST',
+        body: { expected_version: Number(b.dataset.ver), availability_state: 'UNAVAILABLE', reason_code: 'SAFETY_HOLD' },
+      });
+      notify('Immediate protective safety hold placed on facility');
+      return render();
+    }
+    if (act === 'rise-safety-clear') {
+      await api(`/engines/rise/facilities/${b.dataset.id}/availability`, {
+        method: 'POST',
+        body: { expected_version: Number(b.dataset.ver), availability_state: 'AVAILABLE' },
+      });
+      notify('Safety hold cleared by independent authority');
+      return render();
+    }
+    if (act === 'agent-preview-role') {
+      let body;
+      if (me.role === 'student') {
+        body = { agent_id: 'A0', purpose: 'ROUTE_INTENT', payload: { intent_text: 'help me understand my skill gap plan' } };
+      } else if (me.role === 'reviewer') {
+        body = { agent_id: 'A0', purpose: 'EXPLAIN_WORKFLOW_STEP', payload: { intent_text: 'explain human assessment step' } };
+      } else if (me.role === 'officer') {
+        body = { agent_id: 'A6', purpose: 'ASSIST_RPL_DOSSIER_DRAFT', payload: { opportunity_id: 'rpl-preview', disposition_status: 'UNKNOWN' } };
+      } else {
+        body = { agent_id: 'A3', purpose: 'SUMMARIZE_FORESIGHT_SIGNAL', payload: { query_skill: 'systems engineering', channel: 'CH-1' } };
+      }
+      lastAgentPreview = await api('/agents/invoke', { method: 'POST', body });
+      notify(`${body.agent_id} deterministic fallback preview generated`);
       return render();
     }
     if (act === 'verify-ui10-blocked') {
@@ -1508,6 +1551,7 @@ async function enginesRiseView() {
   const facs = facilities.facilities || [];
   const ress = reservations.reservations || [];
   const canManageRise = ['officer', 'college_admin'].includes(me.role);
+  const canSafetyHold = ['reviewer', 'officer', 'college_admin'].includes(me.role);
   const canResolve = ['reviewer', 'officer', 'college_admin'].includes(me.role);
 
   let html = `<div class="banner"><div><div class="eyebrow">Four deterministic mathematical engines</div><h2>UCEV · CARE · FAIR · RISE</h2><p>All four engines execute deterministically with strict tenant isolation, explicit human authority, and zero hidden composite scores. Conflict/gap locks: <b>ENG-RB-06</b> local canonical, <b>CONF-14</b> OPEN_DECISION.</p></div><div class="symbol" aria-hidden="true">⬡</div></div>`;
@@ -1540,10 +1584,20 @@ async function enginesRiseView() {
   html += `<div style="margin-top:18px">${panel('Engine 3 · FAIR (6-State Evaluation & Selective Disclosure)', 'Missing evidence is UNKNOWN (never auto-GAP) · PREFERRED never blocks · 14-day internal appeal target', fairBody)}</div>`;
 
   const facTable = facs.length
-    ? `<div class="table-wrap"><table><thead><tr><th>Code</th><th>Facility</th><th>Capacity</th><th>Availability (CSM-11)</th><th>Safety Hold</th><th>Version</th><th>Action</th></tr></thead><tbody>${facs.map(f => `<tr><td class="strong">${esc(f.facility_code)}</td><td>${esc(f.name)}</td><td>${f.capacity}</td><td>${badge(f.availability_state)}</td><td>${f.safety_hold_active ? badge('SAFETY_HOLD') : 'Clear'}</td><td>v${f.version}</td><td>${f.availability_state === 'AVAILABLE' ? button('Hold 1 seat', 'rise-hold', `data-id="${f.id}"`, 'secondary') : 'Unavailable'}</td></tr>`).join('')}</tbody></table></div>`
+    ? `<div class="table-wrap"><table><thead><tr><th>Code</th><th>Facility</th><th>Capacity</th><th>Availability (CSM-11)</th><th>Safety Hold</th><th>Version</th><th>Actions</th></tr></thead><tbody>${facs.map(f => {
+        const isReporter = f.safety_hold_reporter_id != null && Number(f.safety_hold_reporter_id) === Number(me.id);
+        const holdBtn = f.availability_state === 'AVAILABLE' && canSafetyHold ? button('Safety hold', 'rise-safety-hold', `data-id="${f.id}" data-ver="${f.version}"`, 'ghost') : '';
+        const clearBtn = f.safety_hold_active && canManageRise ? (isReporter ? '<span class="small muted">Independent lift required</span>' : button('Clear hold', 'rise-safety-clear', `data-id="${f.id}" data-ver="${f.version}"`, 'secondary')) : '';
+        const capForm = canManageRise ? `<form class="row" data-form="rise-capacity" data-id="${f.id}" style="gap:6px;margin-top:6px"><input type="hidden" name="expected_version" value="${f.version}"><label class="small">New cap<input name="new_capacity" type="number" min="0" value="${f.capacity}" aria-label="New capacity for ${esc(f.facility_code)}" style="width:72px"></label><button type="submit" class="button ghost">Update cap</button></form>` : '';
+        return `<tr><td class="strong">${esc(f.facility_code)}</td><td>${esc(f.name)}</td><td>${f.capacity}${capForm}</td><td>${badge(f.availability_state)}</td><td>${f.safety_hold_active ? badge('SAFETY_HOLD') : 'Clear'}</td><td>v${f.version}</td><td><div class="row" style="gap:6px">${f.availability_state === 'AVAILABLE' ? button('Hold 1 seat', 'rise-hold', `data-id="${f.id}"`, 'secondary') : ''}${holdBtn}${clearBtn}</div></td></tr>`;
+      }).join('')}</tbody></table></div>`
     : empty('No RISE shared facilities registered yet.');
   const resTable = ress.length
-    ? `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>ID</th><th>Facility</th><th>Window (UTC)</th><th>Seats</th><th>Status (CSM-12)</th><th>Version</th><th>Actions</th></tr></thead><tbody>${ress.slice(0, 10).map(r => `<tr><td>#${r.id}</td><td>#${r.facility_id}</td><td class="small">${esc(r.start_utc)} → ${esc(r.end_utc)}</td><td>${r.seats}</td><td>${badge(r.status)}</td><td>v${r.version}</td><td>${r.status === 'HELD' ? `${button('Confirm', 'rise-confirm', `data-id="${r.id}" data-ver="${r.version}"`, 'secondary')} ${button('Cancel', 'rise-cancel', `data-id="${r.id}" data-ver="${r.version}"`, 'ghost')}` : r.status === 'CONFIRMED_RESERVED' ? button('Cancel', 'rise-cancel', `data-id="${r.id}" data-ver="${r.version}"`, 'ghost') : '—'}</td></tr>`).join('')}</tbody></table></div>`
+    ? `<div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>ID</th><th>Facility</th><th>Window (UTC)</th><th>Seats</th><th>Status (CSM-12)</th><th>Version</th><th>Actions</th></tr></thead><tbody>${ress.slice(0, 10).map(r => {
+        const canProof = canSafetyHold && r.status === 'CONFIRMED_RESERVED' && Number(r.learner_id) !== Number(me.id);
+        const proofForm = canProof ? `<form class="form" data-form="rise-proof" data-id="${r.id}" style="margin-top:8px;min-width:220px"><label class="small">Token SHA-256 (64 hex)<input name="token_digest_sha256" required minlength="64" maxlength="64" placeholder="64-char sha256"></label><label class="small">Actual start (UTC)<input name="actual_start_utc" required value="${esc(r.start_utc)}"></label><label class="small">Actual end (UTC)<input name="actual_end_utc" required value="${esc(r.end_utc)}"></label><label class="small">NDA-safe feedback<input name="nda_safe_feedback" maxlength="500"></label><button type="submit" class="button secondary">Verify proof</button></form>` : '';
+        return `<tr><td>#${r.id}</td><td>#${r.facility_id}</td><td class="small">${esc(r.start_utc)} → ${esc(r.end_utc)}</td><td>${r.seats}</td><td>${badge(r.status)}</td><td>v${r.version}</td><td>${r.status === 'HELD' ? `${button('Confirm', 'rise-confirm', `data-id="${r.id}" data-ver="${r.version}"`, 'secondary')} ${button('Cancel', 'rise-cancel', `data-id="${r.id}" data-ver="${r.version}"`, 'ghost')}` : r.status === 'CONFIRMED_RESERVED' ? `${button('Cancel', 'rise-cancel', `data-id="${r.id}" data-ver="${r.version}"`, 'ghost')}${proofForm}` : '—'}</td></tr>`;
+      }).join('')}</tbody></table></div>`
     : '';
   const facForm = canManageRise
     ? `<form class="form inline-grid" data-form="rise-facility" style="margin-top:14px"><label>Code<input name="facility_code" required placeholder="LAB-01"></label><label>Name<input name="name" required placeholder="Shared Robotics Lab"></label><label>Capacity<input name="capacity" type="number" min="0" value="10" required></label><button type="submit" class="button secondary">Register facility</button></form>`
@@ -1560,10 +1614,20 @@ async function aiGovernanceView() {
   let html = `<div class="banner"><div><div class="eyebrow">Governance locks &amp; local advisory AI runtime</div><h2>AI Inference Disabled by Default</h2><p>All 8 agent contracts (A0–A7) and exact 23 IV-06 allowlist tuples are installed for offline governance and deterministic fallback. Paid external AI APIs: <b>0</b>.</p></div><div class="symbol" aria-hidden="true">⊘</div></div>`;
   html += `<div class="grid stats">${metric('AI inference', st.ai_inference_enabled ? 'ENABLED' : 'DISABLED', 'Default fail-closed')}${metric('A7 predictive', st.a7_status, 'Unconditionally blocked')}${metric('UI-10 research', st.ui_10_status, 'HTTP 403 fail-closed')}${metric('Allowlist tuples', st.allowlist_tuple_count, 'Deny-by-default IV-06')}</div>`;
 
+  const previewLabel = me.role === 'student'
+    ? 'Preview A0 deterministic route'
+    : me.role === 'reviewer'
+      ? 'Preview A0 workflow step'
+      : me.role === 'officer'
+        ? 'Preview A6 RPL draft (fallback)'
+        : 'Preview A3 foresight summary (fallback)';
+  const a0ScopeNote = ['officer', 'college_admin'].includes(me.role)
+    ? '<p class="small" style="margin-top:8px">Per IV-06 allowlist, A0 is scoped to learner and assessor roles only; your role uses its permitted advisory fallback tuple.</p>'
+    : '';
   const agentRows = (st.agents || []).map(a => `<tr><td class="strong">${esc(a.agent_id)}</td><td>${badge(a.status)}</td></tr>`).join('');
   html += `<div class="grid cols-2" style="margin-top:18px">
     ${panel('Eight-Agent Contract Roster', 'Advisory only — zero authoritative write grants', `<div class="table-wrap"><table><thead><tr><th>Agent</th><th>Status</th></tr></thead><tbody>${agentRows}</tbody></table></div>`)}
-    ${panel('Bounded Inference & Adapter Health', `Adapter: ${esc(rt.adapter)}`, `<div class="stack"><div class="row spread"><span>Max depth / fan-out / queue</span><b>${st.bounded_inference_limits.max_depth} / ${st.bounded_inference_limits.max_fan_out} / ${st.bounded_inference_limits.queue_max_depth}</b></div><div class="row spread"><span>LLM concurrency</span><b>${st.bounded_inference_limits.llm_concurrency}</b></div><div class="row spread"><span>Cycles permitted</span><b>${st.bounded_inference_limits.cycles_permitted ? 'YES' : 'NO'}</b></div><div class="row spread"><span>CONF-14 rubric equivalence</span><b>${esc(st.conf_14_status)}</b></div><div class="row spread"><span>Deterministic fallback ready</span><b>${rt.deterministic_fallback_ready ? 'YES' : 'NO'}</b></div></div><div class="row" style="margin-top:14px">${button('Preview A0 deterministic route', 'agent-preview-a0', '', 'secondary')}${button('Verify UI-10 blocked (403)', 'verify-ui10-blocked', '', 'ghost')}${canAudit ? button('Run offline eval harness', 'agent-run-eval', '', 'secondary') : ''}</div>${lastAgentPreview ? `<div class="alert" style="margin-top:12px"><b>A0 preview (${esc(lastAgentPreview.csm26_state)}):</b> ${esc(lastAgentPreview.output?.summary || '')}</div>` : ''}${lastUi10Result ? `<div class="alert good" style="margin-top:12px"><b>UI-10 check:</b> ${esc(lastUi10Result)}</div>` : ''}${lastEvalResult ? `<div class="alert good" style="margin-top:12px"><b>Offline eval:</b> ${lastEvalResult.passed_checks}/${lastEvalResult.total_checks} checks passed (AI inference used: false).</div>` : ''}`)}
+    ${panel('Bounded Inference & Adapter Health', `Adapter: ${esc(rt.adapter)}`, `<div class="stack"><div class="row spread"><span>Max depth / fan-out / queue</span><b>${st.bounded_inference_limits.max_depth} / ${st.bounded_inference_limits.max_fan_out} / ${st.bounded_inference_limits.queue_max_depth}</b></div><div class="row spread"><span>LLM concurrency</span><b>${st.bounded_inference_limits.llm_concurrency}</b></div><div class="row spread"><span>Cycles permitted</span><b>${st.bounded_inference_limits.cycles_permitted ? 'YES' : 'NO'}</b></div><div class="row spread"><span>CONF-14 rubric equivalence</span><b>${esc(st.conf_14_status)}</b></div><div class="row spread"><span>Deterministic fallback ready</span><b>${rt.deterministic_fallback_ready ? 'YES' : 'NO'}</b></div></div><div class="row" style="margin-top:14px">${button(previewLabel, 'agent-preview-role', '', 'secondary')}${button('Verify UI-10 blocked (403)', 'verify-ui10-blocked', '', 'ghost')}${canAudit ? button('Run offline eval harness', 'agent-run-eval', '', 'secondary') : ''}</div>${a0ScopeNote}${lastAgentPreview ? `<div class="alert" style="margin-top:12px"><b>${esc(lastAgentPreview.agent_id)} preview (${esc(lastAgentPreview.csm26_state)}):</b> ${esc(lastAgentPreview.output?.summary || '')}</div>` : ''}${lastUi10Result ? `<div class="alert good" style="margin-top:12px"><b>UI-10 check:</b> ${esc(lastUi10Result)}</div>` : ''}${lastEvalResult ? `<div class="alert good" style="margin-top:12px"><b>Offline eval:</b> ${lastEvalResult.passed_checks}/${lastEvalResult.total_checks} checks passed (AI inference used: false).</div>` : ''}`)}
   </div>`;
 
   if (canAudit) {

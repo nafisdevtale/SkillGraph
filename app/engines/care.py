@@ -153,61 +153,84 @@ def pomdp_mastery_step(
             human_authority_required=False,
         ).to_dict()
 
-    # Assistance discount factor: heavier assistance yields lower independence/transfer gain
+    # Discrete 4-state belief-simplex POMDP per mastery dimension (K, P, R, T, I)
+    state_labels: tuple[str, ...] = ("LOW", "DEVELOPING", "PROFICIENT", "ADVANCED")
+    state_centers: tuple[float, ...] = (0.15, 0.45, 0.72, 0.92)
     assist_idx = ASSISTANCE_LEVELS.index(assistance_level)  # 0=L5 .. 5=L0
     autonomy_weight = round((assist_idx + 1) / len(ASSISTANCE_LEVELS), 4)
 
-    # 1. Transition model P(M_{t+1} | M_t, action, assistance, context)
-    if action == "REST":
-        pred = MasteryVector5D(
-            K=_clamp01(current.K - 0.01),
-            P=_clamp01(current.P - 0.01),
-            R=_clamp01(current.R - 0.02),
-            T=_clamp01(current.T - 0.01),
-            I=current.I,
-        )
-    elif action == "REMEDIATE":
-        pred = MasteryVector5D(
-            K=_clamp01(current.K + 0.08 * (1.0 - current.K)),
-            P=_clamp01(current.P + 0.07 * (1.0 - current.P)),
-            R=_clamp01(current.R + 0.05 * (1.0 - current.R)),
-            T=_clamp01(current.T + 0.03 * autonomy_weight * (1.0 - current.T)),
-            I=_clamp01(current.I + 0.02 * autonomy_weight * (1.0 - current.I)),
-        )
-    elif action == "ASSESS_TRANSFER":
-        pred = MasteryVector5D(
-            K=_clamp01(current.K + 0.02 * (1.0 - current.K)),
-            P=_clamp01(current.P + 0.03 * (1.0 - current.P)),
-            R=_clamp01(current.R + 0.04 * (1.0 - current.R)),
-            T=_clamp01(current.T + 0.12 * autonomy_weight * (1.0 - current.T)),
-            I=_clamp01(current.I + 0.10 * autonomy_weight * (1.0 - current.I)),
-        )
-    else:  # PRACTICE
-        pred = MasteryVector5D(
-            K=_clamp01(current.K + 0.06 * (1.0 - current.K)),
-            P=_clamp01(current.P + 0.08 * (1.0 - current.P)),
-            R=_clamp01(current.R + 0.06 * (1.0 - current.R)),
-            T=_clamp01(current.T + 0.05 * autonomy_weight * (1.0 - current.T)),
-            I=_clamp01(current.I + 0.06 * autonomy_weight * (1.0 - current.I)),
-        )
+    def _encode_belief(val: float) -> list[float]:
+        # Smooth unimodal prior simplex centered at current mastery value
+        weights = [math.exp(-((val - c) ** 2) / 0.08) for c in state_centers]
+        total = sum(weights)
+        return [w / total for w in weights]
 
-    # 2. Observation model P(o_t | M_t, assistance, context) — separate from transition!
-    # Higher assistance inflates apparent expected performance (scaffolding illusion avoided)
+    def _expectation(simplex: list[float]) -> float:
+        return _clamp01(sum(p * c for p, c in zip(simplex, state_centers)))
+
+    def _dim_transition(dim: str) -> list[list[float]]:
+        # Row-stochastic P(s' | s, action, assistance_level)
+        if action == "REST":
+            return [
+                [0.95, 0.05, 0.00, 0.00],
+                [0.10, 0.88, 0.02, 0.00],
+                [0.00, 0.12, 0.86, 0.02],
+                [0.00, 0.00, 0.10, 0.90],
+            ]
+        # Higher autonomy enables larger transitions on Transfer/Independence
+        scale = autonomy_weight if dim in {"T", "I"} else 0.75 + 0.25 * autonomy_weight
+        if action == "REMEDIATE":
+            up = 0.24 * scale
+        elif action == "ASSESS_TRANSFER":
+            up = (0.30 if dim in {"T", "I"} else 0.10) * scale
+        else:  # PRACTICE
+            up = 0.20 * scale
+        dn = 0.03
+        return [
+            [1.0 - up, up, 0.0, 0.0],
+            [dn, 1.0 - dn - up, up, 0.0],
+            [0.0, dn, 1.0 - dn - up, up],
+            [0.0, 0.0, dn, 1.0 - dn],
+        ]
+
+    # Separate observation model P(o_t | s', assistance_level, context)
+    # Heavy assistance shifts expected observation upward (prevents scaffolding illusion)
     assist_boost = 0.25 * (1.0 - autonomy_weight)
-    expected_obs = _clamp01(0.30 * pred.K + 0.30 * pred.P + 0.15 * pred.R + 0.15 * pred.T + 0.10 * pred.I + assist_boost)
-    obs_error = obs - expected_obs
-    obs_likelihood = round(math.exp(-2.0 * (obs_error ** 2)), 6)
+    obs_lik = [
+        math.exp(-2.5 * ((obs - min(1.0, c + assist_boost)) ** 2))
+        for c in state_centers
+    ]
 
-    # Deterministic Kalman-like bounded posterior correction (scaled by autonomy so L5 cannot spike I/T)
-    gain_k = 0.20
-    gain_it = 0.22 * autonomy_weight
-    nxt = MasteryVector5D(
-        K=_clamp01(pred.K + gain_k * obs_error),
-        P=_clamp01(pred.P + gain_k * obs_error),
-        R=_clamp01(pred.R + 0.15 * obs_error),
-        T=_clamp01(pred.T + gain_it * obs_error),
-        I=_clamp01(pred.I + gain_it * obs_error),
+    prior_simplices: dict[str, dict[str, float]] = {}
+    pred_vals: dict[str, float] = {}
+    belief_simplices: dict[str, dict[str, float]] = {}
+    next_vals: dict[str, float] = {}
+
+    for dim in ("K", "P", "R", "T", "I"):
+        cur_val = getattr(current, dim)
+        b_prev = _encode_belief(cur_val)
+        prior_simplices[dim] = {lbl: round(p, 6) for lbl, p in zip(state_labels, b_prev)}
+        t_mat = _dim_transition(dim)
+        # Predict step: b_pred(s') = sum_s P(s'|s,a) * b(s)
+        b_pred = [sum(b_prev[i] * t_mat[i][j] for i in range(4)) for j in range(4)]
+        pred_vals[dim] = _expectation(b_pred)
+        # Bayes update step: b'(s') proportional to P(o|s',a) * b_pred(s')
+        unnorm = [b_pred[j] * obs_lik[j] for j in range(4)]
+        z = sum(unnorm)
+        b_post = [u / z for u in unnorm] if z > 0.0 else b_pred
+        # Exact normalization residue check on argmax
+        rounded = [round(p, 6) for p in b_post]
+        max_i = max(range(4), key=lambda idx: rounded[idx])
+        rounded[max_i] = round(rounded[max_i] + (1.0 - sum(rounded)), 6)
+        belief_simplices[dim] = {lbl: rounded[j] for j, lbl in enumerate(state_labels)}
+        next_vals[dim] = _expectation(b_post)
+
+    pred = MasteryVector5D(**pred_vals)
+    nxt = MasteryVector5D(**next_vals)
+    expected_obs = _clamp01(
+        0.30 * pred.K + 0.30 * pred.P + 0.15 * pred.R + 0.15 * pred.T + 0.10 * pred.I + assist_boost
     )
+    obs_likelihood = round(math.exp(-2.5 * ((obs - expected_obs) ** 2)), 6)
 
     # Assistance fading / root-cause remediation routing
     if obs >= 0.80 and assist_idx < len(ASSISTANCE_LEVELS) - 1:
@@ -228,6 +251,9 @@ def pomdp_mastery_step(
         "previous_mastery": current.to_dict(),
         "predicted_mastery": pred.to_dict(),
         "next_mastery": nxt.to_dict(),
+        "prior_simplices": prior_simplices,
+        "belief_simplices": belief_simplices,
+        "pomdp_representation": "DISCRETE_4STATE_PER_DIMENSION_SIMPLEX",
         "expected_observation_given_assistance": expected_obs,
         "observed_score": obs,
         "observation_likelihood_estimate": obs_likelihood,
@@ -252,7 +278,7 @@ def pomdp_mastery_step(
         },
         payload=payload,
         explanations=[
-            "Separate transition and observation models adjust for assistance-level scaffolding.",
+            "Discrete 4-state belief-simplex POMDP per dimension with separate transition and observation models.",
             "Formative practice evidence is strictly excluded from summative placement screening.",
         ],
         human_authority_required=False,
@@ -302,10 +328,39 @@ def evaluate_dated_liquidity_ledger(
     ordered = sorted(entries, key=lambda e: (e.date_iso, e.month_index, kind_rank.get(e.kind, 9), e.description))
 
     balance = initial_savings_paise
-    min_headroom: int | None = None
     violations: list[dict[str, Any]] = []
     excluded_unconfirmed_paise = 0
     trace: list[dict[str, Any]] = []
+
+    # Day-0 reserve floor validation ALWAYS executes before any future confirmed receipts
+    first_month = min(
+        protected_reserve_floor_by_month_paise.keys()
+    ) if protected_reserve_floor_by_month_paise else (ordered[0].month_index if ordered else 1)
+    first_floor = protected_reserve_floor_by_month_paise.get(first_month, 0)
+    min_headroom: int = balance - first_floor
+    if balance < first_floor:
+        violations.append({
+            "date_iso": "INITIAL",
+            "month_index": first_month,
+            "kind": "INITIAL_RESERVE_FLOOR_CHECK",
+            "description": "Initial savings below protected reserve floor before future receipts",
+            "balance_after_paise": balance,
+            "balance_after_inr": paise_to_rupees_str(balance),
+            "reserve_floor_paise": first_floor,
+            "reserve_floor_inr": paise_to_rupees_str(first_floor),
+            "shortfall_paise": first_floor - balance,
+            "shortfall_inr": paise_to_rupees_str(first_floor - balance),
+        })
+    trace.append({
+        "date_iso": "INITIAL",
+        "month_index": first_month,
+        "kind": "INITIAL_SAVINGS",
+        "counted": True,
+        "amount_paise": initial_savings_paise,
+        "balance_after_paise": balance,
+        "reserve_floor_paise": first_floor,
+        "headroom_paise": balance - first_floor,
+    })
 
     for e in ordered:
         if e.amount_paise < 0:
@@ -331,7 +386,7 @@ def evaluate_dated_liquidity_ledger(
             balance -= e.amount_paise
 
         headroom = balance - floor
-        if min_headroom is None or headroom < min_headroom:
+        if headroom < min_headroom:
             min_headroom = headroom
         if balance < floor or balance < 0:
             violations.append({
@@ -356,23 +411,6 @@ def evaluate_dated_liquidity_ledger(
             "reserve_floor_paise": floor,
             "headroom_paise": headroom,
         })
-
-    if min_headroom is None:
-        default_floor = min(protected_reserve_floor_by_month_paise.values()) if protected_reserve_floor_by_month_paise else 0
-        min_headroom = balance - default_floor
-        if balance < default_floor:
-            violations.append({
-                "date_iso": "INITIAL",
-                "month_index": 0,
-                "kind": "RESERVE_FLOOR_CHECK",
-                "description": "Initial savings below protected reserve floor",
-                "balance_after_paise": balance,
-                "balance_after_inr": paise_to_rupees_str(balance),
-                "reserve_floor_paise": default_floor,
-                "reserve_floor_inr": paise_to_rupees_str(default_floor),
-                "shortfall_paise": default_floor - balance,
-                "shortfall_inr": paise_to_rupees_str(default_floor - balance),
-            })
 
     return {
         "feasible": len(violations) == 0,
@@ -411,11 +449,38 @@ def _dominates(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
     return all(x >= y for x, y in zip(a, b)) and any(x > y for x, y in zip(a, b))
 
 
+def _check_finite_coord(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise EngineError(
+            f"Pareto coordinate {name!r} must be a finite number, got {val!r}.",
+            code="INVALID_PARETO_COORDINATE",
+            http_status=422,
+        )
+    return float(val)
+
+
+def _check_non_negative_hours(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise EngineError(
+            f"Time input {name!r} must be a finite non-negative number, got {val!r}.",
+            code="INVALID_TIME_INPUT",
+            http_status=422,
+        )
+    fval = float(val)
+    if fval < 0.0:
+        raise EngineError(
+            f"Time input {name!r} cannot be negative, got {val!r}.",
+            code="INVALID_TIME_INPUT",
+            http_status=422,
+        )
+    return fval
+
+
 def compute_pareto_frontier(candidates: list[dict[str, Any]], keys: tuple[str, ...]) -> list[dict[str, Any]]:
     """Compute exact non-dominated Pareto set over the specified dimensions without scalar collapse."""
     if not candidates:
         return []
-    vectors = [tuple(float(c[k]) for k in keys) for c in candidates]
+    vectors = [tuple(_check_finite_coord(c[k], k) for k in keys) for c in candidates]
     frontier: list[dict[str, Any]] = []
     for i, cand in enumerate(candidates):
         dominated = any(j != i and _dominates(vectors[j], vectors[i]) for j in range(len(candidates)))
@@ -479,11 +544,11 @@ def plan_care_pathways(
         ).to_dict()
 
     # Fixed learner non-negotiable time budget (rest, care, work, commute subtracted from gross hours)
-    avail_hours = float(learner_constraints["weekly_available_hours"])
-    rest_h = float(learner_constraints.get("rest_hours", 0.0))
-    care_h = float(learner_constraints.get("care_hours", 0.0))
-    work_h = float(learner_constraints.get("work_hours", 0.0))
-    commute_h = float(learner_constraints.get("commute_hours", 0.0))
+    avail_hours = _check_non_negative_hours(learner_constraints["weekly_available_hours"], "weekly_available_hours")
+    rest_h = _check_non_negative_hours(learner_constraints.get("rest_hours", 0.0), "rest_hours")
+    care_h = _check_non_negative_hours(learner_constraints.get("care_hours", 0.0), "care_hours")
+    work_h = _check_non_negative_hours(learner_constraints.get("work_hours", 0.0), "work_hours")
+    commute_h = _check_non_negative_hours(learner_constraints.get("commute_hours", 0.0), "commute_hours")
     net_study_hours = avail_hours - (rest_h + care_h + work_h + commute_h)
 
     init_savings_paise = rupees_to_paise(learner_constraints["initial_savings_inr"])
@@ -534,7 +599,7 @@ def plan_care_pathways(
             reasons.append(f"CALENDAR_CONFLICT:{','.join(overlaps)}")
 
         # Weekly time check including rest, care, work, commute
-        req_hours = float(plan.get("weekly_hours_required", 0.0))
+        req_hours = _check_non_negative_hours(plan.get("weekly_hours_required", 0.0), f"{pid}.weekly_hours_required")
         if req_hours > net_study_hours:
             reasons.append(f"WEEKLY_TIME_EXCEEDED:{req_hours}>{net_study_hours}")
 
@@ -571,9 +636,9 @@ def plan_care_pathways(
             })
             continue
 
-        # Build exact 7D and separate 5D coordinates
-        coords_7d = {k: float(plan.get(k, 0.0)) for k in DEVELOPMENTAL_7D_KEYS}
-        coords_5d = {k: float(plan.get(k, 0.0)) for k in FORESIGHT_5D_KEYS}
+        # Build exact 7D and separate 5D finite coordinates
+        coords_7d = {k: _check_finite_coord(plan.get(k, 0.0), f"{pid}.{k}") for k in DEVELOPMENTAL_7D_KEYS}
+        coords_5d = {k: _check_finite_coord(plan.get(k, 0.0), f"{pid}.{k}") for k in FORESIGHT_5D_KEYS}
         feasible.append({
             "plan_id": pid,
             "title": plan.get("title", pid),

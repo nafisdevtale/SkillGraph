@@ -559,8 +559,8 @@ async function main() {
     a11yAudits.push(await runA11yAudit(cdp, 'student_engines_rise_desktop'));
 
     await clickSelector(cdp, 'nav.nav button[data-nav="ai-gov"]');
-    await waitForSelector(cdp, 'button[data-action="agent-preview-a0"]');
-    await clickSelector(cdp, 'button[data-action="agent-preview-a0"]');
+    await waitForSelector(cdp, 'button[data-action="agent-preview-role"]');
+    await clickSelector(cdp, 'button[data-action="agent-preview-role"]');
     await waitForSelector(cdp, 'button[data-action="verify-ui10-blocked"]');
     await clickSelector(cdp, 'button[data-action="verify-ui10-blocked"]');
     await delay(250);
@@ -729,6 +729,23 @@ async function main() {
     await clickSelector(cdp, 'button[data-action="record-fairness-audit"]');
     await delay(350);
     a11yAudits.push(await runA11yAudit(cdp, 'officer_reports_desktop'));
+
+    // Officer Engines & RISE governance UI (facility register + safety hold) & AI Governance A6 preview
+    await clickSelector(cdp, 'nav.nav button[data-nav="engines"]');
+    await waitForSelector(cdp, 'form[data-form="rise-facility"]');
+    await setValue(cdp, 'form[data-form="rise-facility"] input[name="facility_code"]', 'E2E-LAB-1');
+    await setValue(cdp, 'form[data-form="rise-facility"] input[name="name"]', 'E2E Shared Lab');
+    await clickSelector(cdp, 'form[data-form="rise-facility"] button[type="submit"]');
+    await waitForSelector(cdp, 'button[data-action="rise-safety-hold"]');
+    await clickSelector(cdp, 'button[data-action="rise-safety-hold"]');
+    await delay(250);
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_engines_rise_desktop'));
+
+    await clickSelector(cdp, 'nav.nav button[data-nav="ai-gov"]');
+    await waitForSelector(cdp, 'button[data-action="agent-preview-role"]');
+    await clickSelector(cdp, 'button[data-action="agent-preview-role"]');
+    await delay(250);
+    a11yAudits.push(await runA11yAudit(cdp, 'officer_ai_governance_desktop'));
 
     // Governance audit view + Audit checkpoint download
     await clickSelector(cdp, 'nav.nav button[data-nav="audit"]');

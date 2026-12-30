@@ -126,7 +126,7 @@ def register_agents_routes(app: FastAPI, principal_dep: Callable[..., Any], role
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     u["tenant_id"], u["id"], res["correlation_id"], res["agent_id"], res["tuple_id"],
-                    res["purpose"], res["csm26_state"], 1 if res["fallback_used"] else 0,
+                    res["purpose"], res["csm26_state"], bool(res["fallback_used"]),
                     res["input_digest_sha256"], res["output_digest_sha256"],
                     res["model_id"], res["latency_ms"], utc_now(),
                 ),

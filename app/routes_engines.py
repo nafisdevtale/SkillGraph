@@ -14,13 +14,14 @@ from .engines import (
     GOVERNANCE_LOCKS,
     SPEC_CONFLICTS_AND_GAPS,
     EngineError,
+    canonical_digest_sha256,
     care,
     fair,
     integration,
     rise,
     ucev,
 )
-from .store import as_dict, connection, log_event, log_security_failure, utc_now
+from .store import as_dict, connection, is_postgres, log_event, log_security_failure, utc_now
 
 
 def _err_to_http(exc: EngineError) -> HTTPException:
@@ -53,11 +54,13 @@ class UcevNodeIn(BaseModel):
     node_key: str = Field(min_length=1, max_length=128)
     node_type: str
     record_kind: Literal["HISTORICAL_CONTRIBUTION", "CURRENT_PROFICIENCY", "GENERAL"] = "GENERAL"
-    status: str = "ACTIVE"
+    status: str = "SUBMITTED"
     role_label: str = Field(default="EVIDENCE", max_length=64)
     property_name: str = Field(default="competency", max_length=64)
     proficiency_level: Literal["L1", "L2", "L3", "L4", "L5"] | None = None
     currency_state: str = "CURRENCY_UNKNOWN"
+    target_user_id: int | None = None
+    evidence_id: int | None = None
     trust: dict[str, float] = Field(default_factory=lambda: {"integrity": 1.0, "authenticity": 1.0, "reliability": 1.0, "attribution": 1.0})
     uncertainty_6d: dict[str, float] = Field(
         default_factory=lambda: {
@@ -113,8 +116,6 @@ class UcevResolveIn(BaseModel):
     expected_version: int = Field(ge=1)
     status: Literal["RESOLVED", "DISMISSED"]
     resolution_note: str = Field(min_length=3, max_length=1000)
-    coi_cleared: bool = False
-    has_verified_evidence: bool = False
     is_reinstatement: bool = False
 
 
@@ -213,33 +214,122 @@ class RiseExecutionProofIn(BaseModel):
 
 
 class HandoffIn(BaseModel):
+    """Closed handoff request schema — client cannot assert consent, revocation, G1-G8, COI, or dual-control."""
     model_config = ConfigDict(extra="forbid")
     idempotency_key: str = Field(min_length=1, max_length=128)
+    target_user_id: int | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
-    consent_active: bool = False
-    revocation_active: bool = False
-    g1_g8_admitted: bool = False
-    contains_minor_data: bool | None = None
-    dual_control_approvals: int = Field(default=0, ge=0)
-    coi_cleared: bool = False
+
+
+def _derive_server_handoff_facts(c: Any, *, tenant_id: int, actor_id: int, subject_uid: int, handoff_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Derive consent, revocation, COI, dual-control, and Zone E G1-G8 facts solely from DB tables."""
+    urow = c.execute(
+        "SELECT is_active, erased_at, share_with_recruiters, github_consent FROM users WHERE id=? AND tenant_id=?",
+        (subject_uid, tenant_id),
+    ).fetchone()
+    if not urow:
+        return {
+            "consent_active": False,
+            "revocation_active": True,
+            "g1_g8_admitted": False,
+            "contains_minor_data": None,
+            "dual_control_approvals": 0,
+            "coi_cleared": False,
+        }
+    is_active = bool(urow["is_active"])
+    erased = urow["erased_at"] is not None
+    share_rec = bool(urow["share_with_recruiters"])
+    gh_consent = bool(urow["github_consent"])
+
+    # Latest explicit consent revocation check in consent_history
+    revoked_rows = c.execute(
+        "SELECT consent_type, granted FROM consent_history WHERE tenant_id=? AND user_id=? ORDER BY id DESC",
+        (tenant_id, subject_uid),
+    ).fetchall()
+    latest_by_type: dict[str, int] = {}
+    for rr in revoked_rows:
+        ctype = str(rr["consent_type"])
+        if ctype not in latest_by_type:
+            latest_by_type[ctype] = int(rr["granted"])
+
+    revocation_active = (not is_active) or erased
+    if handoff_id == "HO-05":
+        # Disclosure to FAIR strictly requires explicit share_with_recruiters=True and not revoked
+        consent_active = (not revocation_active) and share_rec and (latest_by_type.get("recruiter_sharing", 1) == 1)
+    elif handoff_id in {"HO-01", "HO-02", "HO-06"}:
+        # Learner workflow handoffs require active non-erased learner and no revoked placement/github consent
+        consent_active = (not revocation_active) and (
+            latest_by_type.get("placement_processing", 1) == 1
+        ) and (
+            gh_consent or latest_by_type.get("github", 1) == 1
+        )
+    else:
+        consent_active = (not revocation_active)
+
+    # Check active reviewer/officer COI declaration against subject
+    coi_row = c.execute(
+        "SELECT 1 FROM reviewer_coi_declarations "
+        "WHERE tenant_id=? AND reviewer_id=? AND student_id=? "
+        "AND declaration_status IN ('conflict_declared','review_declined') LIMIT 1",
+        (tenant_id, actor_id, subject_uid),
+    ).fetchone()
+    coi_cleared = (coi_row is None) and (actor_id != subject_uid or handoff_id in {"HO-01", "HO-02", "HO-06", "HO-07"})
+
+    # Dual-control count for HO-12 derived from distinct authoritative appeal/escalation approvals (fail closed to 0)
+    dual_control_approvals = 0
+    if handoff_id == "HO-12":
+        case_id = payload.get("case_id")
+        if isinstance(case_id, int):
+            approvers = c.execute(
+                "SELECT COUNT(DISTINCT actor_id) FROM audit_events "
+                "WHERE tenant_id=? AND action IN ('appeal.reviewed','escalation.updated','handoff.ho12.approved') "
+                "AND detail_json LIKE ?",
+                (tenant_id, f'%"case_id": {case_id}%'),
+            ).fetchone()
+            dual_control_approvals = int(approvers[0]) if approvers else 0
+
+    # Zone E G1-G8 admission & adult-age verification remain fail-closed until DS-01..27 / DPDP registries exist
+    return {
+        "consent_active": consent_active,
+        "revocation_active": revocation_active,
+        "g1_g8_admitted": False,
+        "contains_minor_data": None,
+        "dual_control_approvals": dual_control_approvals,
+        "coi_cleared": coi_cleared,
+    }
 
 
 def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], role_check_fn: Callable[..., Any]) -> None:
     @app.get("/api/engines/status", tags=["engines"])
     def engines_status(u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
             tid = u["tenant_id"]
-            counts = {
-                "ucev_nodes": c.execute("SELECT COUNT(*) FROM ucev_cacg_nodes WHERE tenant_id=?", (tid,)).fetchone()[0],
-                "ucev_open_contradictions": c.execute(
-                    "SELECT COUNT(*) FROM ucev_contradictions WHERE tenant_id=? AND status='OPEN'", (tid,)
-                ).fetchone()[0],
-                "care_plans": c.execute("SELECT COUNT(*) FROM care_plans WHERE tenant_id=?", (tid,)).fetchone()[0],
-                "fair_evaluations": c.execute("SELECT COUNT(*) FROM fair_evaluations WHERE tenant_id=?", (tid,)).fetchone()[0],
-                "rise_facilities": c.execute("SELECT COUNT(*) FROM rise_facilities WHERE tenant_id=?", (tid,)).fetchone()[0],
-                "rise_reservations": c.execute("SELECT COUNT(*) FROM rise_reservations WHERE tenant_id=?", (tid,)).fetchone()[0],
-                "handoff_events": c.execute("SELECT COUNT(*) FROM engine_handoff_events WHERE tenant_id=?", (tid,)).fetchone()[0],
-            }
+            if u["role"] == "student":
+                uid = u["id"]
+                counts = {
+                    "ucev_nodes": c.execute("SELECT COUNT(*) FROM ucev_cacg_nodes WHERE tenant_id=? AND user_id=?", (tid, uid)).fetchone()[0],
+                    "ucev_open_contradictions": c.execute(
+                        "SELECT COUNT(*) FROM ucev_contradictions WHERE tenant_id=? AND user_id=? AND status='OPEN'", (tid, uid)
+                    ).fetchone()[0],
+                    "care_plans": c.execute("SELECT COUNT(*) FROM care_plans WHERE tenant_id=? AND user_id=?", (tid, uid)).fetchone()[0],
+                    "fair_evaluations": c.execute("SELECT COUNT(*) FROM fair_evaluations WHERE tenant_id=? AND user_id=?", (tid, uid)).fetchone()[0],
+                    "rise_facilities": c.execute("SELECT COUNT(*) FROM rise_facilities WHERE tenant_id=?", (tid,)).fetchone()[0],
+                    "rise_reservations": c.execute("SELECT COUNT(*) FROM rise_reservations WHERE tenant_id=? AND learner_id=?", (tid, uid)).fetchone()[0],
+                    "handoff_events": 0,
+                }
+            else:
+                counts = {
+                    "ucev_nodes": c.execute("SELECT COUNT(*) FROM ucev_cacg_nodes WHERE tenant_id=?", (tid,)).fetchone()[0],
+                    "ucev_open_contradictions": c.execute(
+                        "SELECT COUNT(*) FROM ucev_contradictions WHERE tenant_id=? AND status='OPEN'", (tid,)
+                    ).fetchone()[0],
+                    "care_plans": c.execute("SELECT COUNT(*) FROM care_plans WHERE tenant_id=?", (tid,)).fetchone()[0],
+                    "fair_evaluations": c.execute("SELECT COUNT(*) FROM fair_evaluations WHERE tenant_id=?", (tid,)).fetchone()[0],
+                    "rise_facilities": c.execute("SELECT COUNT(*) FROM rise_facilities WHERE tenant_id=?", (tid,)).fetchone()[0],
+                    "rise_reservations": c.execute("SELECT COUNT(*) FROM rise_reservations WHERE tenant_id=?", (tid,)).fetchone()[0],
+                    "handoff_events": c.execute("SELECT COUNT(*) FROM engine_handoff_events WHERE tenant_id=?", (tid,)).fetchone()[0] if u["role"] in {"officer", "college_admin"} else 0,
+                }
         return {
             "engine_versions": ENGINE_VERSIONS,
             "governance_locks": GOVERNANCE_LOCKS,
@@ -250,14 +340,45 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
     # ==================== UCEV ====================
     @app.post("/api/engines/ucev/nodes", tags=["engines"])
     def ucev_create_node(body: UcevNodeIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
+        ntype = body.node_type.upper()
+        nstatus = body.status.upper()
+
+        # AUD17-01: Students may ONLY submit non-verified evidence/activity records — never VERIFIED/ASSERTION/CURRENT_PROFICIENCY
+        if u["role"] == "student":
+            if (
+                ntype in {"ASSERTION", "ASSESSMENT", "COMPETENCY"}
+                or body.record_kind == "CURRENT_PROFICIENCY"
+                or body.proficiency_level is not None
+                or nstatus not in {"SUBMITTED", "OBSERVED"}
+            ):
+                log_security_failure(
+                    tenant_id=u["tenant_id"],
+                    actor_id=u["id"],
+                    operation="ucev.node.self_verify",
+                    failure_code="UCEV_STUDENT_SELF_VERIFICATION_FORBIDDEN",
+                    http_status=403,
+                    detail=f"type={ntype} kind={body.record_kind} status={nstatus} level={body.proficiency_level}",
+                )
+                raise HTTPException(
+                    403,
+                    detail={
+                        "code": "UCEV_STUDENT_SELF_VERIFICATION_FORBIDDEN",
+                        "message": "Students cannot self-verify competencies or create ASSERTION/CURRENT_PROFICIENCY/VERIFIED nodes.",
+                    },
+                )
+            nstatus = "SUBMITTED"
+            owner_uid = u["id"]
+        else:
+            owner_uid = body.target_user_id if body.target_user_id is not None else u["id"]
+
         try:
-            # Validate via domain dataclasses
             trust = ucev.TrustVector(**body.trust)
             u6 = ucev.UncertaintyVector6D(**body.uncertainty_6d)
             node = ucev.CACGNode(
                 node_id=body.node_key,
-                node_type=body.node_type.upper(),
-                status=body.status.upper(),
+                node_type=ntype,
+                status=nstatus,
                 role=body.role_label,
                 property_name=body.property_name,
             )
@@ -271,28 +392,75 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
         now = utc_now()
         try:
             with connection() as c:
+                # Verify target user exists in tenant
+                if owner_uid != u["id"]:
+                    tgt = c.execute("SELECT id FROM users WHERE id=? AND tenant_id=?", (owner_uid, u["tenant_id"])).fetchone()
+                    if not tgt:
+                        raise HTTPException(404, "Target learner not found in tenant.")
+                # Authorized reviewer creating VERIFIED / CURRENT_PROFICIENCY / ASSERTION requires independent evidence & COI check
+                if u["role"] != "student" and (
+                    nstatus == "VERIFIED" or body.record_kind == "CURRENT_PROFICIENCY" or ntype == "ASSERTION"
+                ):
+                    if int(owner_uid) == int(u["id"]):
+                        raise HTTPException(403, "Reviewers cannot verify their own competency assertions.")
+                    coi_hit = c.execute(
+                        "SELECT 1 FROM reviewer_coi_declarations "
+                        "WHERE tenant_id=? AND reviewer_id=? AND student_id=? "
+                        "AND declaration_status IN ('conflict_declared','review_declined') LIMIT 1",
+                        (u["tenant_id"], u["id"], owner_uid),
+                    ).fetchone()
+                    if coi_hit:
+                        raise HTTPException(403, "Active COI declaration blocks verifying assertions for this learner.")
+                    if body.evidence_id is not None:
+                        ev_ok = c.execute(
+                            "SELECT 1 FROM evidence WHERE id=? AND tenant_id=? AND user_id=? AND status='verified'",
+                            (body.evidence_id, u["tenant_id"], owner_uid),
+                        ).fetchone()
+                    else:
+                        ev_ok = c.execute(
+                            "SELECT 1 FROM evidence WHERE tenant_id=? AND user_id=? AND status='verified' LIMIT 1",
+                            (u["tenant_id"], owner_uid),
+                        ).fetchone()
+                    if not ev_ok:
+                        raise HTTPException(
+                            422,
+                            detail={
+                                "code": "UCEV_VERIFIED_EVIDENCE_REQUIRED",
+                                "message": "Creating a VERIFIED/ASSERTION/CURRENT_PROFICIENCY node requires verified backing evidence in DB.",
+                            },
+                        )
+
                 cur = c.execute(
                     "INSERT INTO ucev_cacg_nodes "
                     "(tenant_id, user_id, node_key, node_type, record_kind, status, role_label, property_name, "
                     "proficiency_level, currency_state, trust_json, uncertainty_6d_json, metadata_json, created_by, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
-                        u["tenant_id"], u["id"], node.node_id, node.node_type, body.record_kind, node.status,
+                        u["tenant_id"], owner_uid, node.node_id, node.node_type, body.record_kind, node.status,
                         node.role, node.property_name, body.proficiency_level, body.currency_state.upper(),
                         json.dumps(trust.to_dict()), json.dumps(u6.to_dict()), json.dumps(body.metadata),
                         u["id"], now,
                     ),
                 )
                 nid = cur.lastrowid
-                log_event(c, u["tenant_id"], u["id"], "ucev.node_created", {"node_id": nid, "node_key": node.node_id})
+                log_event(c, u["tenant_id"], u["id"], "ucev.node_created", {"node_id": nid, "node_key": node.node_id, "status": node.status})
         except Exception as exc:
             if _is_unique_error(exc):
                 raise HTTPException(409, f"UCEV node_key '{body.node_key}' already exists in tenant.")
             raise
-        return {"id": nid, "node_key": node.node_id, "record_kind": body.record_kind, "trust": trust.to_dict(), "uncertainty_6d": u6.to_dict()}
+        return {
+            "id": nid,
+            "node_key": node.node_id,
+            "record_kind": body.record_kind,
+            "status": node.status,
+            "user_id": owner_uid,
+            "trust": trust.to_dict(),
+            "uncertainty_6d": u6.to_dict(),
+        }
 
     @app.get("/api/engines/ucev/nodes", tags=["engines"])
     def ucev_list_nodes(u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
             if u["role"] == "student":
                 rows = c.execute(
@@ -315,7 +483,25 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/ucev/edges", tags=["engines"])
     def ucev_create_edge(body: UcevEdgeIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
+            trow = c.execute(
+                "SELECT user_id FROM ucev_cacg_nodes WHERE tenant_id=? AND node_key=?",
+                (u["tenant_id"], body.target_node_key),
+            ).fetchone()
+            if not trow:
+                raise HTTPException(404, f"Target node_key '{body.target_node_key}' not found in tenant.")
+            if u["role"] == "student":
+                if int(trow["user_id"]) != int(u["id"]):
+                    raise HTTPException(403, "Cannot attach provenance edges to another learner's node.")
+                dep_keys = {str(dep) for cl in body.dnf_clauses for dep in cl}
+                for dk in dep_keys:
+                    drow = c.execute(
+                        "SELECT user_id FROM ucev_cacg_nodes WHERE tenant_id=? AND node_key=?",
+                        (u["tenant_id"], dk),
+                    ).fetchone()
+                    if drow and int(drow["user_id"]) != int(u["id"]):
+                        raise HTTPException(403, "Cannot reference another learner's node in DNF clauses.")
             cur = c.execute(
                 "INSERT INTO ucev_cacg_edges "
                 "(tenant_id, target_node_key, dnf_clauses_json, role_label, property_name, created_by, created_at) "
@@ -331,6 +517,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/ucev/belief-update", tags=["engines"])
     def ucev_belief_update(body: UcevBeliefIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         try:
             post = ucev.bayes_belief_update(
                 prior=body.prior,
@@ -355,15 +542,33 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/ucev/recompute", tags=["engines"])
     def ucev_recompute(body: UcevRecomputeIn, u=Depends(principal_dep)):
+        # AUD17-05: Strict role check + student-owned subgraph isolation
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
-            nodes_rows = c.execute(
-                "SELECT node_key, node_type, status, role_label, property_name, version FROM ucev_cacg_nodes WHERE tenant_id=?",
-                (u["tenant_id"],),
-            ).fetchall()
-            edges_rows = c.execute(
-                "SELECT target_node_key, dnf_clauses_json FROM ucev_cacg_edges WHERE tenant_id=? ORDER BY id ASC",
-                (u["tenant_id"],),
-            ).fetchall()
+            if u["role"] == "student":
+                nodes_rows = c.execute(
+                    "SELECT node_key, node_type, status, role_label, property_name, version "
+                    "FROM ucev_cacg_nodes WHERE tenant_id=? AND user_id=?",
+                    (u["tenant_id"], u["id"]),
+                ).fetchall()
+                owned_keys = {nr["node_key"] for nr in nodes_rows}
+                edges_rows = [
+                    er
+                    for er in c.execute(
+                        "SELECT target_node_key, dnf_clauses_json FROM ucev_cacg_edges WHERE tenant_id=? ORDER BY id ASC",
+                        (u["tenant_id"],),
+                    ).fetchall()
+                    if er["target_node_key"] in owned_keys
+                ]
+            else:
+                nodes_rows = c.execute(
+                    "SELECT node_key, node_type, status, role_label, property_name, version FROM ucev_cacg_nodes WHERE tenant_id=?",
+                    (u["tenant_id"],),
+                ).fetchall()
+                edges_rows = c.execute(
+                    "SELECT target_node_key, dnf_clauses_json FROM ucev_cacg_edges WHERE tenant_id=? ORDER BY id ASC",
+                    (u["tenant_id"],),
+                ).fetchall()
         clauses_map: dict[str, list[tuple[str, ...]]] = {}
         for er in edges_rows:
             for cl in _loads(er["dnf_clauses_json"], []):
@@ -401,6 +606,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/ucev/contradictions", tags=["engines"])
     def ucev_create_contradiction(body: UcevContradictionIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         target_uid = body.user_id if (body.user_id is not None and u["role"] != "student") else u["id"]
         with connection() as c:
             cur = c.execute(
@@ -418,6 +624,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.get("/api/engines/ucev/contradictions", tags=["engines"])
     def ucev_list_contradictions(u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
             if u["role"] == "student":
                 rows = c.execute(
@@ -438,36 +645,71 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/ucev/contradictions/{contradiction_id}/resolve", tags=["engines"])
     def ucev_resolve_contradiction(contradiction_id: int, body: UcevResolveIn, u=Depends(principal_dep)):
-        try:
-            ucev.authorize_human_resolution(
-                actor_role=u["role"],
-                coi_cleared=body.coi_cleared,
-                has_verified_evidence=body.has_verified_evidence,
-                is_reinstatement=body.is_reinstatement,
-            )
-        except EngineError as exc:
-            raise _err_to_http(exc)
+        # AUD17-08: Server-derived COI & verified evidence checks — zero client trust booleans
+        role_check_fn(u, "reviewer", "officer", "college_admin")
+        now = utc_now()
         with connection() as c:
             row = c.execute(
-                "SELECT id, status, version FROM ucev_contradictions WHERE id=? AND tenant_id=?",
+                "SELECT id, user_id, status, version FROM ucev_contradictions WHERE id=? AND tenant_id=?",
                 (contradiction_id, u["tenant_id"]),
             ).fetchone()
             if not row:
                 raise HTTPException(404, "Contradiction not found.")
+            student_id = int(row["user_id"])
+            if int(u["id"]) == student_id:
+                raise HTTPException(403, "Cannot self-resolve your own contradiction.")
             if int(row["version"]) != body.expected_version:
                 raise HTTPException(409, f"Stale version: expected {body.expected_version}, current {row['version']}.")
-            now = utc_now()
+
+            coi_hit = c.execute(
+                "SELECT 1 FROM reviewer_coi_declarations "
+                "WHERE tenant_id=? AND reviewer_id=? AND student_id=? "
+                "AND declaration_status IN ('conflict_declared','review_declined') LIMIT 1",
+                (u["tenant_id"], u["id"], student_id),
+            ).fetchone()
+            coi_cleared = coi_hit is None
+
+            ev_hit = c.execute(
+                "SELECT 1 FROM evidence "
+                "WHERE tenant_id=? AND user_id=? AND status='verified' "
+                "AND (expires_at IS NULL OR expires_at > ?) LIMIT 1",
+                (u["tenant_id"], student_id, now),
+            ).fetchone()
+            has_verified_evidence = ev_hit is not None
+
+            try:
+                ucev.authorize_human_resolution(
+                    actor_role=u["role"],
+                    coi_cleared=coi_cleared,
+                    has_verified_evidence=has_verified_evidence,
+                    is_reinstatement=body.is_reinstatement,
+                )
+            except EngineError as exc:
+                log_security_failure(
+                    tenant_id=u["tenant_id"],
+                    actor_id=u["id"],
+                    operation="ucev.contradiction.resolve",
+                    failure_code=exc.code,
+                    http_status=exc.http_status,
+                    detail=f"contradiction_id={contradiction_id}",
+                )
+                raise _err_to_http(exc)
+
             c.execute(
                 "UPDATE ucev_contradictions SET status=?, resolution_note=?, resolved_by=?, resolved_at=?, version=version+1 "
                 "WHERE id=? AND tenant_id=? AND version=?",
                 (body.status, body.resolution_note, u["id"], now, contradiction_id, u["tenant_id"], body.expected_version),
             )
-            log_event(c, u["tenant_id"], u["id"], "ucev.contradiction_resolved", {"contradiction_id": contradiction_id, "status": body.status})
+            log_event(
+                c, u["tenant_id"], u["id"], "ucev.contradiction_resolved",
+                {"contradiction_id": contradiction_id, "status": body.status, "coi_cleared": True, "has_verified_evidence": has_verified_evidence},
+            )
         return {"id": contradiction_id, "status": body.status, "version": body.expected_version + 1, "resolved_at": now}
 
     # ==================== CARE ====================
     @app.post("/api/engines/care/plan", tags=["engines"])
     def care_create_plan(body: CarePlanIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         try:
             env = care.plan_care_pathways(
                 learner_ref=body.learner_ref,
@@ -499,6 +741,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.get("/api/engines/care/plans", tags=["engines"])
     def care_list_plans(u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
             if u["role"] == "student":
                 rows = c.execute(
@@ -521,6 +764,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/care/plans/{plan_id}/decision", tags=["engines"])
     def care_decide_plan(plan_id: int, body: CareDecisionIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "officer", "college_admin")
         with connection() as c:
             row = c.execute(
                 "SELECT id, user_id FROM care_plans WHERE id=? AND tenant_id=?",
@@ -540,6 +784,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/care/mastery-step", tags=["engines"])
     def care_mastery_step(body: CareMasteryStepIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         try:
             mv = care.MasteryVector5D(K=body.K, P=body.P, R=body.R, T=body.T, I=body.I)
             return care.pomdp_mastery_step(
@@ -557,6 +802,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
     # ==================== FAIR ====================
     @app.post("/api/engines/fair/evaluate", tags=["engines"])
     def fair_evaluate(body: FairEvaluateIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         target_uid = body.user_id if (body.user_id is not None and u["role"] != "student") else u["id"]
         try:
             env = fair.evaluate_fair_matrix(
@@ -576,6 +822,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
         except EngineError as exc:
             raise _err_to_http(exc)
         p = env["payload"]
+        stored_payload = {**p, "selective_disclosure_view": disclosure}
         disp_status = p["disposition"]["status"]
         with connection() as c:
             cur = c.execute(
@@ -585,10 +832,10 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     u["tenant_id"], target_uid, u["id"], body.opportunity_id, disp_status,
-                    1 if body.blind_mode else 0, env["engine_version"],
+                    bool(body.blind_mode), env["engine_version"],
                     env["input_digest_sha256"], env["output_digest_sha256"],
                     json.dumps(p["requirement_evaluation"]["matrix"]),
-                    json.dumps(p), utc_now(),
+                    json.dumps(stored_payload), utc_now(),
                 ),
             )
             eid = cur.lastrowid
@@ -597,12 +844,57 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.get("/api/engines/fair/evaluations", tags=["engines"])
     def fair_list_evaluations(u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin", "recruiter")
         with connection() as c:
             if u["role"] == "student":
                 rows = c.execute(
                     "SELECT * FROM fair_evaluations WHERE tenant_id=? AND user_id=? ORDER BY id DESC LIMIT 50",
                     (u["tenant_id"], u["id"]),
                 ).fetchall()
+            elif u["role"] == "recruiter":
+                # AUD17-03 / AUD17-15: Recruiter ONLY receives consented learners' blind-filtered selective disclosure
+                rows = c.execute(
+                    "SELECT fe.id, fe.opportunity_id, fe.disposition_status, fe.engine_version, "
+                    "fe.output_digest_sha256, fe.payload_json, fe.created_at "
+                    "FROM fair_evaluations fe "
+                    "JOIN users usr ON usr.id = fe.user_id AND usr.tenant_id = fe.tenant_id "
+                    "WHERE fe.tenant_id=? AND usr.share_with_recruiters=? "
+                    "AND usr.is_active=? AND usr.erased_at IS NULL "
+                    "ORDER BY fe.id DESC LIMIT 50",
+                    (u["tenant_id"], True, True),
+                ).fetchall()
+                sanitized_out = []
+                for r in rows:
+                    raw_p = _loads(r["payload_json"], {})
+                    sd = raw_p.get("selective_disclosure_view")
+                    if not isinstance(sd, dict):
+                        # Fail closed: if no explicit selective disclosure view exists, re-apply blind mode with empty consent
+                        sd = fair.apply_selective_disclosure(
+                            evaluation_payload=raw_p,
+                            consented_requirement_ids=[],
+                            learner_attributes={},
+                            blind_mode=True,
+                        )
+                    else:
+                        # Re-strip any nested protected attributes defensively
+                        dropped: set[str] = set()
+                        sd = {
+                            **sd,
+                            "blind_mode": True,
+                            "visible_attributes": fair._strip_protected_recursive(sd.get("visible_attributes") or {}, dropped),
+                            "human_hiring_decision": None,
+                        }
+                    sanitized_out.append({
+                        "id": r["id"],
+                        "opportunity_id": r["opportunity_id"],
+                        "disposition_status": r["disposition_status"],
+                        "engine_version": r["engine_version"],
+                        "output_digest_sha256": r["output_digest_sha256"],
+                        "created_at": r["created_at"],
+                        "blind_mode": True,
+                        "selective_disclosure": sd,
+                    })
+                return {"evaluations": sanitized_out}
             else:
                 rows = c.execute(
                     "SELECT * FROM fair_evaluations WHERE tenant_id=? ORDER BY id DESC LIMIT 50",
@@ -639,10 +931,10 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                     "INSERT INTO rise_facilities "
                     "(tenant_id, facility_code, name, cluster_region, partner_name, partner_vetting_status, "
                     "capacity, availability_state, safety_hold_active, version, created_by, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'AVAILABLE', 0, 1, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'AVAILABLE', ?, 1, ?, ?)",
                     (
                         u["tenant_id"], body.facility_code.strip(), body.name.strip(), body.cluster_region.strip(),
-                        body.partner_name.strip(), body.partner_vetting_status, body.capacity, u["id"], utc_now(),
+                        body.partner_name.strip(), body.partner_vetting_status, body.capacity, False, u["id"], utc_now(),
                     ),
                 )
                 fid = cur.lastrowid
@@ -655,6 +947,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.get("/api/engines/rise/facilities", tags=["engines"])
     def rise_list_facilities(u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
             rows = c.execute(
                 "SELECT * FROM rise_facilities WHERE tenant_id=? ORDER BY id DESC LIMIT 100",
@@ -689,7 +982,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                 "unavailable_reason=?, version=? WHERE id=? AND tenant_id=? AND version=?",
                 (
                     nxt["availability_state"],
-                    1 if nxt["safety_hold_active"] else 0,
+                    bool(nxt["safety_hold_active"]),
                     reporter_id,
                     nxt["unavailable_reason"],
                     nxt["new_version"],
@@ -750,7 +1043,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                     (
                         u["tenant_id"], u["id"],
                         f"cap-cancel-{facility_id}-{item['reservation_id']}-v{rec['new_version']}",
-                        json.dumps(item), json.dumps(item), now,
+                        canonical_digest_sha256(item), json.dumps(item), now,
                     ),
                 )
             log_event(c, u["tenant_id"], u["id"], "rise.capacity_reconciled", rec)
@@ -758,6 +1051,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/rise/reservations", tags=["engines"])
     def rise_create_reservation(body: RiseReservationIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         try:
             digest = rise.build_reservation_idempotency_digest(
                 actor_id=u["id"],
@@ -773,59 +1067,68 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
         except EngineError as exc:
             raise _err_to_http(exc)
 
-        with connection() as c:
-            existing = c.execute(
-                "SELECT * FROM rise_reservations WHERE tenant_id=? AND idempotency_digest=?",
-                (u["tenant_id"], digest),
-            ).fetchone()
-            if existing:
-                return {"idempotent_replay": True, "reservation": as_dict(existing)}
+        # AUD17-04: Serialize concurrent bookings per facility via BEGIN IMMEDIATE (SQLite) & FOR UPDATE (PostgreSQL)
+        try:
+            with connection(immediate=True) as c:
+                existing = c.execute(
+                    "SELECT * FROM rise_reservations WHERE tenant_id=? AND idempotency_digest=?",
+                    (u["tenant_id"], digest),
+                ).fetchone()
+                if existing:
+                    return {"idempotent_replay": True, "reservation": as_dict(existing)}
 
-            frow = c.execute(
-                "SELECT * FROM rise_facilities WHERE id=? AND tenant_id=?",
-                (body.facility_id, u["tenant_id"]),
-            ).fetchone()
-            if not frow:
-                raise HTTPException(404, "Facility not found.")
-            fac = as_dict(frow)
-            res_rows = [
-                as_dict(r)
-                for r in c.execute(
-                    "SELECT * FROM rise_reservations WHERE facility_id=? AND tenant_id=?",
+                lock_clause = " FOR UPDATE" if is_postgres() else ""
+                frow = c.execute(
+                    f"SELECT * FROM rise_facilities WHERE id=? AND tenant_id=?{lock_clause}",
                     (body.facility_id, u["tenant_id"]),
-                ).fetchall()
-            ]
-            try:
-                check = rise.check_facility_bookable(
-                    facility=fac,
-                    reservations=res_rows,
-                    start_utc=body.start_utc,
-                    end_utc=body.end_utc,
-                    seats=body.seats,
-                    paid_priority_requested=body.paid_priority_requested,
-                )
-            except EngineError as exc:
-                raise _err_to_http(exc)
+                ).fetchone()
+                if not frow:
+                    raise HTTPException(404, "Facility not found.")
+                fac = as_dict(frow)
+                res_rows = [
+                    as_dict(r)
+                    for r in c.execute(
+                        "SELECT * FROM rise_reservations WHERE facility_id=? AND tenant_id=?",
+                        (body.facility_id, u["tenant_id"]),
+                    ).fetchall()
+                ]
+                now_dt = datetime.now(timezone.utc)
+                now = now_dt.isoformat(timespec="seconds")
+                try:
+                    check = rise.check_facility_bookable(
+                        facility=fac,
+                        reservations=res_rows,
+                        start_utc=body.start_utc,
+                        end_utc=body.end_utc,
+                        seats=body.seats,
+                        paid_priority_requested=body.paid_priority_requested,
+                        now_utc=now,
+                    )
+                except EngineError as exc:
+                    raise _err_to_http(exc)
 
-            now_dt = datetime.now(timezone.utc)
-            now = now_dt.isoformat(timespec="seconds")
-            exp = (now_dt + timedelta(seconds=body.ttl_seconds)).isoformat(timespec="seconds")
-            cur = c.execute(
-                "INSERT INTO rise_reservations "
-                "(tenant_id, facility_id, learner_id, start_utc, end_utc, seats, status, ttl_seconds, "
-                "expires_at_utc, idempotency_digest, version, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'HELD', ?, ?, ?, 1, ?, ?)",
-                (
-                    u["tenant_id"], body.facility_id, u["id"], body.start_utc, body.end_utc,
-                    body.seats, body.ttl_seconds, exp, digest, now, now,
-                ),
-            )
-            rid = cur.lastrowid
-            log_event(c, u["tenant_id"], u["id"], "rise.reservation_held", {"reservation_id": rid, "facility_id": body.facility_id})
+                exp = (now_dt + timedelta(seconds=body.ttl_seconds)).isoformat(timespec="seconds")
+                cur = c.execute(
+                    "INSERT INTO rise_reservations "
+                    "(tenant_id, facility_id, learner_id, start_utc, end_utc, seats, status, ttl_seconds, "
+                    "expires_at_utc, idempotency_digest, version, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'HELD', ?, ?, ?, 1, ?, ?)",
+                    (
+                        u["tenant_id"], body.facility_id, u["id"], body.start_utc, body.end_utc,
+                        body.seats, body.ttl_seconds, exp, digest, now, now,
+                    ),
+                )
+                rid = cur.lastrowid
+                log_event(c, u["tenant_id"], u["id"], "rise.reservation_held", {"reservation_id": rid, "facility_id": body.facility_id})
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                raise HTTPException(409, detail={"code": "RISE_RESERVATION_CONTENTION", "message": "Concurrent reservation lock contention; retry."})
+            raise
         return {"idempotent_replay": False, "reservation_id": rid, "status": "HELD", "expires_at_utc": exp, "version": 1, "capacity_check": check}
 
     @app.get("/api/engines/rise/reservations", tags=["engines"])
     def rise_list_reservations(u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
             if u["role"] == "student":
                 rows = c.execute(
@@ -841,6 +1144,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/rise/reservations/{reservation_id}/transition", tags=["engines"])
     def rise_transition_reservation(reservation_id: int, body: RiseTransitionIn, u=Depends(principal_dep)):
+        role_check_fn(u, "student", "reviewer", "officer", "college_admin")
         with connection() as c:
             row = c.execute(
                 "SELECT * FROM rise_reservations WHERE id=? AND tenant_id=?",
@@ -877,7 +1181,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                     (
                         u["tenant_id"], u["id"],
                         f"res-{reservation_id}-v{nxt['new_version']}",
-                        json.dumps(proj), json.dumps(proj), now,
+                        canonical_digest_sha256(proj), json.dumps(proj), now,
                     ),
                 )
             log_event(c, u["tenant_id"], u["id"], "rise.reservation_transitioned", {"reservation_id": reservation_id, **nxt})
@@ -885,6 +1189,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.post("/api/engines/rise/reservations/{reservation_id}/execution-proof", tags=["engines"])
     def rise_submit_execution_proof(reservation_id: int, body: RiseExecutionProofIn, u=Depends(principal_dep)):
+        role_check_fn(u, "reviewer", "officer", "college_admin")
         with connection() as c:
             row = c.execute(
                 "SELECT * FROM rise_reservations WHERE id=? AND tenant_id=?",
@@ -945,26 +1250,47 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
     # ==================== CROSS-ENGINE HANDOFFS (HO-01..HO-12) ====================
     @app.post("/api/engines/handoffs/{handoff_id}", tags=["engines"])
     def execute_engine_handoff(handoff_id: str, body: HandoffIn, u=Depends(principal_dep)):
+        # AUD17-02: Derive consent, revocation, G1-G8, minor status, dual-control & COI exclusively from DB
+        hid = handoff_id.upper().strip()
+        subject_uid = (
+            body.target_user_id
+            if (body.target_user_id is not None and u["role"] in {"reviewer", "officer", "college_admin"})
+            else u["id"]
+        )
+        with connection() as c:
+            if subject_uid != u["id"]:
+                tgt = c.execute("SELECT id FROM users WHERE id=? AND tenant_id=?", (subject_uid, u["tenant_id"])).fetchone()
+                if not tgt:
+                    raise HTTPException(404, "Target learner not found in tenant.")
+            facts = _derive_server_handoff_facts(
+                c,
+                tenant_id=u["tenant_id"],
+                actor_id=u["id"],
+                subject_uid=subject_uid,
+                handoff_id=hid,
+                payload=body.payload,
+            )
+
         try:
             rec = integration.execute_handoff(
-                handoff_id=handoff_id,
+                handoff_id=hid,
                 tenant_id=u["tenant_id"],
                 actor_id=u["id"],
                 actor_role=u["role"],
                 idempotency_key=body.idempotency_key,
                 payload=body.payload,
-                consent_active=body.consent_active,
-                revocation_active=body.revocation_active,
-                g1_g8_admitted=body.g1_g8_admitted,
-                contains_minor_data=body.contains_minor_data,
-                dual_control_approvals=body.dual_control_approvals,
-                coi_cleared=body.coi_cleared,
+                consent_active=facts["consent_active"],
+                revocation_active=facts["revocation_active"],
+                g1_g8_admitted=facts["g1_g8_admitted"],
+                contains_minor_data=facts["contains_minor_data"],
+                dual_control_approvals=facts["dual_control_approvals"],
+                coi_cleared=facts["coi_cleared"],
             )
         except EngineError as exc:
             log_security_failure(
                 tenant_id=u["tenant_id"],
                 actor_id=u["id"],
-                operation=f"handoff.{handoff_id.lower()}",
+                operation=f"handoff.{hid.lower()}",
                 failure_code=exc.code,
                 http_status=exc.http_status,
                 detail=str(exc),
@@ -972,6 +1298,13 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
             raise _err_to_http(exc)
 
         with connection() as c:
+            # Store metadata-only sanitized projection (no sensitive raw payloads)
+            meta_proj = {
+                "handoff_id": rec["handoff_id"],
+                "status": rec["status"],
+                "write_authority_transferred": False,
+                "keys": sorted(str(k) for k in (rec.get("sanitized_projection") or {}).keys()),
+            }
             cur = c.execute(
                 "INSERT INTO engine_handoff_events "
                 "(tenant_id, actor_id, handoff_id, contract_version, idempotency_key, status, payload_digest_sha256, projection_json, created_at) "
@@ -979,7 +1312,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
                 (
                     u["tenant_id"], u["id"], rec["handoff_id"], rec["contract_version"],
                     rec["idempotency_key"], rec["status"], rec["payload_digest_sha256"],
-                    json.dumps(rec.get("sanitized_projection", {})), rec["executed_at_utc"],
+                    json.dumps(meta_proj), rec["executed_at_utc"],
                 ),
             )
             eid = cur.lastrowid
@@ -987,6 +1320,7 @@ def register_engines_routes(app: FastAPI, principal_dep: Callable[..., Any], rol
 
     @app.get("/api/engines/handoffs", tags=["engines"])
     def list_engine_handoffs(u=Depends(principal_dep)):
+        role_check_fn(u, "officer", "college_admin")
         with connection() as c:
             rows = c.execute(
                 "SELECT * FROM engine_handoff_events WHERE tenant_id=? ORDER BY id DESC LIMIT 100",

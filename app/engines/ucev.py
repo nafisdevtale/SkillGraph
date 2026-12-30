@@ -324,13 +324,40 @@ def bayes_belief_update(
     prior: dict[str, float],
     transition_matrix: dict[str, dict[str, float]],
     observation_likelihood: dict[str, float],
+    row_sum_tolerance: float = 1e-6,
 ) -> dict[str, Any]:
-    """Discrete Bayes filter: b'(s) proportional to P(o|s,a) * sum_{s'} P(s|s',a) * b(s')."""
+    """Discrete Bayes filter: b'(s) proportional to P(o|s,a) * sum_{s'} P(s|s',a) * b(s').
+
+    Validates that every transition row in transition_matrix is stochastic (sums to 1.0 ± tolerance).
+    """
     if not prior:
         raise EngineError("Prior belief distribution cannot be empty", code="INVALID_BELIEF")
     states = list(prior.keys())
     for s in states:
         _check_unit_interval(prior[s], f"prior[{s}]")
+    for s_prev in states:
+        if s_prev not in transition_matrix or not isinstance(transition_matrix[s_prev], dict):
+            raise EngineError(
+                f"Missing transition row for state {s_prev!r}.",
+                code="INVALID_TRANSITION_MATRIX",
+                http_status=422,
+            )
+        row = transition_matrix[s_prev]
+        row_sum = 0.0
+        for s_next in states:
+            if s_next not in row:
+                raise EngineError(
+                    f"Incomplete transition row for state {s_prev!r}: missing {s_next!r}.",
+                    code="INVALID_TRANSITION_MATRIX",
+                    http_status=422,
+                )
+            row_sum += _check_unit_interval(row[s_next], f"transition[{s_prev}->{s_next}]")
+        if not math.isfinite(row_sum) or abs(row_sum - 1.0) > row_sum_tolerance:
+            raise EngineError(
+                f"Transition row for state {s_prev!r} sums to {row_sum:.8f}; must equal 1.0 (±{row_sum_tolerance}).",
+                code="INVALID_TRANSITION_MATRIX",
+                http_status=422,
+            )
     prior_sum = sum(prior.values())
     if prior_sum <= 0.0:
         return {
@@ -347,10 +374,7 @@ def bayes_belief_update(
         obs_p = _check_unit_interval(observation_likelihood.get(s, 0.0), f"observation_likelihood[{s}]")
         pred = 0.0
         for s_prev in states:
-            t_p = _check_unit_interval(
-                transition_matrix.get(s_prev, {}).get(s, 0.0),
-                f"transition[{s_prev}->{s}]",
-            )
+            t_p = float(transition_matrix[s_prev][s])
             pred += t_p * norm_prior[s_prev]
         unnormalized[s] = obs_p * pred
 
@@ -531,17 +555,76 @@ def _eval_dnf_status(
 
 
 def _toposort_or_cycles(node_map: dict[str, CACGNode]) -> tuple[list[str], set[str]]:
-    in_degree: dict[str, int] = {nid: 0 for nid in node_map}
-    dependents: dict[str, list[str]] = {nid: [] for nid in node_map}
-    for nid, node in node_map.items():
-        seen_deps: set[str] = set()
-        for clause in node.dnf_clauses:
-            for dep in clause:
-                if dep in node_map and dep not in seen_deps:
-                    seen_deps.add(dep)
-                    dependents[dep].append(nid)
-                    in_degree[nid] += 1
-    q = deque(sorted(nid for nid, deg in in_degree.items() if deg == 0))
+    """Compute true cycle members via iterative Tarjan SCC + topological order of non-cyclic nodes.
+
+    Only nodes inside an SCC of size > 1 or with a self-loop are marked cyclic; non-cyclic
+    downstream dependents of a cycle remain in topological order so they evaluate cleanly
+    to SUPPORT_LOST (or SUPPORTED via an alternative non-cyclic DNF rescue clause).
+    """
+    deps: dict[str, list[str]] = {
+        nid: sorted({d for cl in node.dnf_clauses for d in cl if d in node_map})
+        for nid, node in node_map.items()
+    }
+
+    # Iterative Tarjan's SCC over dependency edges (nid -> dep)
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    scc_stack: list[str] = []
+    cyclic: set[str] = set()
+
+    for root in sorted(node_map):
+        if root in indices:
+            continue
+        call_stack: list[tuple[str, int]] = [(root, 0)]
+        indices[root] = lowlink[root] = index_counter
+        index_counter += 1
+        scc_stack.append(root)
+        on_stack.add(root)
+        while call_stack:
+            v, i = call_stack[-1]
+            nbrs = deps[v]
+            if i < len(nbrs):
+                call_stack[-1] = (v, i + 1)
+                w = nbrs[i]
+                if w not in indices:
+                    indices[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    scc_stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, 0))
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[v])
+                if lowlink[v] == indices[v]:
+                    comp: list[str] = []
+                    while True:
+                        w = scc_stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    if len(comp) > 1:
+                        cyclic.update(comp)
+                    elif comp[0] in deps[comp[0]]:
+                        cyclic.add(comp[0])
+
+    # Topological sort strictly over non-cyclic nodes (edges from cyclic nodes are already resolved as non-SUPPORTED)
+    non_cyclic = [nid for nid in sorted(node_map) if nid not in cyclic]
+    non_cyclic_set = set(non_cyclic)
+    in_degree: dict[str, int] = {nid: 0 for nid in non_cyclic}
+    dependents: dict[str, list[str]] = {nid: [] for nid in non_cyclic}
+    for nid in non_cyclic:
+        for dep in deps[nid]:
+            if dep in non_cyclic_set:
+                dependents[dep].append(nid)
+                in_degree[nid] += 1
+    q = deque(sorted(nid for nid in non_cyclic if in_degree[nid] == 0))
     order: list[str] = []
     while q:
         cur = q.popleft()
@@ -550,7 +633,6 @@ def _toposort_or_cycles(node_map: dict[str, CACGNode]) -> tuple[list[str], set[s
             in_degree[nxt] -= 1
             if in_degree[nxt] == 0:
                 q.append(nxt)
-    cyclic = {nid for nid in node_map if nid not in order}
     return order, cyclic
 
 

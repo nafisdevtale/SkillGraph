@@ -177,18 +177,34 @@ def check_allowlist_tuple(agent_id: str, iv06_role: str, purpose: str) -> Allowl
     return tup
 
 
+def _collect_strings(obj: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            out.append(str(k))
+            out.extend(_collect_strings(v))
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            out.extend(_collect_strings(item))
+    return out
+
+
 def scan_untrusted_text(payload: dict[str, Any]) -> None:
     """Reject prompt injections and forbidden authority imperatives inside untrusted inputs."""
-    serialized = json.dumps(payload, ensure_ascii=True).lower()
+    raw_chunks = _collect_strings(payload)
+    raw_chunks.append(json.dumps(payload, ensure_ascii=True))
+    normalized = " | ".join(re.sub(r"\s+", " ", chunk).strip().lower() for chunk in raw_chunks)
     for phrase in FORBIDDEN_AUTHORITY_IMPERATIVES:
-        if phrase in serialized:
+        if phrase in normalized:
             raise GovernanceBlockedError(
                 f"Forbidden authority imperative detected in agent payload: '{phrase}'.",
                 code="FORBIDDEN_AUTHORITY_IMPERATIVE",
                 http_status=422,
             )
     for pat in _PROMPT_INJECTION_PATTERNS:
-        if pat.search(serialized):
+        if pat.search(normalized):
             raise GovernanceBlockedError(
                 "Prompt-injection pattern detected; untrusted artifact content cannot issue instructions.",
                 code="PROMPT_INJECTION_BLOCKED",

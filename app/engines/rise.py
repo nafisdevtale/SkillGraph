@@ -241,8 +241,19 @@ def check_facility_bookable(
     end_utc: str,
     seats: int,
     paid_priority_requested: bool = False,
+    now_utc: str | None = None,
+    allow_historical_backfill: bool = False,
 ) -> dict[str, Any]:
-    """Validate CSM-11 availability, vetting, no paid priority, and exact peak capacity."""
+    """Validate CSM-11 availability, vetting, no paid priority, non-past start, and exact peak capacity."""
+    q_start, _q_end = validate_half_open_interval(start_utc, end_utc)
+    if not allow_historical_backfill:
+        now_dt = parse_utc(now_utc or utc_now_iso(), "now_utc")
+        if q_start < now_dt:
+            raise EngineError(
+                f"Booking interval start_utc {q_start.isoformat(timespec='seconds')} is in the past.",
+                code="PAST_BOOKING_INTERVAL_FORBIDDEN",
+                http_status=422,
+            )
     if paid_priority_requested:
         raise GovernanceBlockedError(
             "Paid priority booking is strictly prohibited in RISE.",
@@ -471,6 +482,24 @@ def validate_reservation_transition(
                 code="RESERVATION_LEASE_EXPIRED",
                 http_status=409,
                 details={"requires_separate_expiry_commit": True},
+            )
+
+    # Block premature EXPIRED transition before authoritative expires_at_utc
+    if cur_status == "HELD" and target == "EXPIRED":
+        exp_raw = reservation.get("expires_at_utc")
+        if not exp_raw:
+            raise EngineError(
+                "Missing expires_at_utc; cannot validate EXPIRED transition.",
+                code="MISSING_EXPIRY_TIMESTAMP",
+                http_status=422,
+            )
+        exp_dt = parse_utc(str(exp_raw), "expires_at_utc")
+        if now_dt < exp_dt:
+            raise EngineError(
+                f"Premature EXPIRED transition rejected: now={now_dt.isoformat(timespec='seconds')} "
+                f"< expires_at_utc={exp_dt.isoformat(timespec='seconds')}.",
+                code="PREMATURE_RESERVATION_EXPIRY",
+                http_status=409,
             )
 
     if target == "CANCELLED":
